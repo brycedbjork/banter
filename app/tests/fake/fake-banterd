@@ -1,0 +1,561 @@
+#!/usr/bin/env python3
+"""A fake `banterd serve` speaking protocol v1 (docs/protocol.md) with made-up
+conversations, for banter's tests and its screenshot harness. Never talks to a
+Mac and never sends anything anywhere.
+
+    fake-banterd --state STATE.json [--control DIR] [--caps JSON] [--now ISO]
+                 [--fail MESSAGE] [--drop-before-reply METHOD]
+                 [--cursor-expired] [--corrupt-attachments] [--typing CHAT]
+    fake-banterd --state STATE.json inject-incoming CHAT TEXT [SENDER]
+    fake-banterd --state STATE.json set-caps JSON
+
+State (chats, messages, the event log behind cursors, and the client_ids it
+has answered) lives in STATE.json so a reconnect sees the same Mac. With
+--control, every request is appended to DIR/requests.jsonl and files dropped
+in DIR/inject/ are applied live:
+    {"cmd": "incoming", "chat": "...", "text": "...", "sender": "jonah"}
+    {"cmd": "capabilities", "capabilities": {...}}
+    {"cmd": "typing", "chat": "...", "active": true}
+    {"cmd": "exit"}
+"""
+
+import argparse
+import base64
+import datetime as dt
+import hashlib
+import json
+import os
+import selectors
+import sys
+import time
+
+CHUNK = 192 * 1024
+ALL_OK = {m: "ok" for m in ["send.text", "send.file", "react", "reply", "edit", "unsend",
+                            "chat.markRead", "typing.set"]}
+
+
+# Made-up people. Photos are drawn here as SVG so nothing real is involved.
+PEOPLE = {
+    "maya": ("Maya Okafor", "maya.okafor@icloud.com", ("#c9a27e", "#f2d1b3", "#5b3a26", "#8fb0c8")),
+    "jonah": ("Jonah Reyes", "+14155550111", ("#a77b5a", "#e0b08a", "#2f241d", "#7f9a6e")),
+    "priya": ("Priya Raman", "+14155550122", ("#8a5a3c", "#c8906a", "#1d1512", "#d7b46a")),
+    "dad": ("Dad", "+14155550133", ("#b48a6a", "#e8c0a0", "#bdbdbd", "#6f8297")),
+    "lena": ("Lena Fischer", "lena.fischer@example.com", ("#d8b090", "#f5d6bd", "#c9a14a", "#b07a8f")),
+    "sam": ("Sam Ortiz", "+14155550144", ("#9a6b4f", "#d49c78", "#3b2a20", "#8aa59b")),
+    "saul": ("Saul Navarro", "+14155550155", None),
+}
+
+
+def avatar_svg(colors):
+    skin_dark, skin, hair, bg = colors
+    return ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120" width="120" height="120">'
+            f'<rect width="120" height="120" fill="{bg}"/>'
+            f'<path d="M14 120 Q16 86 60 84 Q104 86 106 120Z" fill="{skin_dark}"/>'
+            f'<rect x="50" y="66" width="20" height="22" fill="{skin_dark}"/>'
+            f'<ellipse cx="60" cy="52" rx="23" ry="27" fill="{skin}"/>'
+            f'<path d="M35 52 Q34 20 60 21 Q88 20 86 52 Q80 34 60 33 Q42 34 35 52Z" fill="{hair}"/>'
+            '</svg>').encode()
+
+
+CABIN_SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 210" width="640" height="420">'
+    '<defs><linearGradient id="sky" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#9fb7cc"/>'
+    '<stop offset="1" stop-color="#e6ddd2"/></linearGradient></defs><rect width="320" height="210" fill="url(#sky)"/>'
+    '<path d="M0 130 L70 60 L120 105 L175 40 L250 115 L320 70 L320 210 L0 210Z" fill="#6f8297"/>'
+    '<path d="M70 60 L88 78 L76 76 L62 70Z M175 40 L196 62 L182 60 L166 52Z" fill="#f4f1ec"/>'
+    '<path d="M0 160 Q80 140 160 152 T320 150 L320 210 L0 210Z" fill="#f1eee8"/>'
+    '<rect x="118" y="128" width="64" height="40" fill="#5b3a26"/><path d="M110 132 L150 104 L190 132Z" fill="#3c2a20"/>'
+    '<path d="M108 132 L150 102 L192 132 L186 134 L150 109 L114 134Z" fill="#fbfaf7"/>'
+    '<rect x="132" y="140" width="12" height="10" fill="#f3c46b"/><rect x="156" y="140" width="12" height="10" fill="#f3c46b"/>'
+    '<path d="M40 170 l8 -26 l8 26z M262 168 l9 -30 l9 30z M286 172 l7 -22 l7 22z" fill="#2f4a3a"/></svg>').encode()
+
+WALL_SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 240" width="640" height="480">'
+    '<rect width="320" height="240" fill="#d9cdb8"/><path d="M40 0 L120 240 L0 240 L0 0Z" fill="#c2b49b"/>'
+    '<circle cx="80" cy="60" r="9" fill="#d9534f"/><circle cx="150" cy="40" r="8" fill="#3a7bd5"/>'
+    '<circle cx="210" cy="90" r="10" fill="#f0ad4e"/><circle cx="120" cy="130" r="8" fill="#5cb85c"/>'
+    '<circle cx="250" cy="170" r="9" fill="#9b59b6"/><circle cx="180" cy="200" r="8" fill="#d9534f"/></svg>').encode()
+
+
+def iso(t):
+    return t.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+
+def parse_iso(s):
+    return dt.datetime.fromisoformat(s.replace("Z", "+00:00"))
+
+
+class Fake:
+    def __init__(self, args):
+        self.args = args
+        self.out = sys.stdout.buffer
+        self.subscribed = False
+        self.uploads = {}
+        self.started = time.monotonic()
+        self.load()
+
+    # State ---------------------------------------------------------------
+    def load(self):
+        if os.path.exists(self.args.state):
+            with open(self.args.state) as f:
+                self.s = json.load(f)
+        else:
+            self.s = seed(parse_iso(self.args.now) if self.args.now else dt.datetime.now(dt.timezone.utc))
+            self.save()
+        if self.args.caps:
+            self.s["caps"] = {**ALL_OK, **json.loads(self.args.caps)}
+
+    def save(self):
+        tmp = self.args.state + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(self.s, f)
+        os.replace(tmp, self.args.state)
+
+    def now(self):
+        # With --now the fake's clock starts there, so new messages line up
+        # with the seeded ones and with the app's BANTER_NOW.
+        if self.args.now:
+            return iso(parse_iso(self.args.now) + dt.timedelta(seconds=time.monotonic() - self.started))
+        return iso(dt.datetime.now(dt.timezone.utc))
+
+    # Wire ------------------------------------------------------------------
+    def write(self, obj):
+        self.out.write(json.dumps(obj, separators=(",", ":"), ensure_ascii=False).encode() + b"\n")
+        self.out.flush()
+
+    def notify(self, method, params):
+        if self.subscribed:
+            self.write({"jsonrpc": "2.0", "method": method, "params": params})
+
+    def event(self, method, params):
+        """Logs a change behind a new cursor and streams it if subscribed."""
+        self.s["seq"] += 1
+        params = dict(params, cursor=str(self.s["seq"]))
+        self.s["events"].append({"seq": self.s["seq"], "method": method, "params": params})
+        self.save()
+        self.notify(method, params)
+
+    def log(self, request):
+        if self.args.control:
+            with open(os.path.join(self.args.control, "requests.jsonl"), "a") as f:
+                f.write(json.dumps(request) + "\n")
+
+    # Objects -----------------------------------------------------------------
+    def chat_object(self, guid):
+        c = dict(self.s["chats"][guid])
+        msgs = [m for m in self.s["messages"].values() if m["chat"] == guid and m["kind"] != "group_event"]
+        msgs.sort(key=lambda m: m["rowid"])
+        c["last_message"] = msgs[-1] if msgs else None
+        return c
+
+    def new_message(self, chat, from_me, text=None, sender=None, parts=None, **extra):
+        self.s["rowid"] += 1
+        chat_obj = self.s["chats"][chat]
+        m = {
+            "guid": "fake-%d" % self.s["rowid"], "chat": chat, "rowid": self.s["rowid"], "from_me": from_me,
+            "sender": None if from_me else person(sender), "service": chat_obj["service"], "sent": self.now(),
+            "delivered": self.now() if from_me else None, "read": None,
+            "parts": parts or [{"index": 0, "kind": "text", "text": text, "mentions": [], "links": []}],
+            "edits": [], "unsent_parts": [], "reply_to": None, "thread_reply_count": 0, "reactions": [],
+            "kind": "message", "group_event": None,
+        }
+        m.update(extra)
+        self.s["messages"][m["guid"]] = m
+        if not from_me:
+            chat_obj["unread"] = chat_obj.get("unread", 0) + 1
+        return m
+
+    def added(self, m):
+        self.event("message.added", {"chat": m["chat"], "message": m})
+        self.event("chat.changed", {"chat": self.chat_object(m["chat"])})
+
+    # Methods -------------------------------------------------------------------
+    def handle(self, req):
+        method, params = req.get("method"), req.get("params") or {}
+        if method == "hello":
+            if params.get("protocol") != 1:
+                raise Err("bad_request", "unsupported protocol", -32602, {"supported": [1]})
+            return {"server": "banterd/0.1.0-fake", "macos": "26.7.3", "db_id": self.s["db_id"],
+                    "capabilities": self.s["caps"], "cursor": str(self.s["seq"])}
+        if method == "subscribe":
+            cursor = params.get("cursor")
+            if cursor is not None and self.args.cursor_expired:
+                raise Err("cursor_expired", "cursor too old")
+            self.subscribed = True
+            replayed = 0
+            if cursor is not None:
+                for e in self.s["events"]:
+                    if e["seq"] > int(cursor):
+                        self.notify(e["method"], e["params"])
+                        replayed += 1
+            if self.args.typing:
+                self.notify("typing", {"chat": self.args.typing, "active": True})
+            return {"cursor": str(self.s["seq"]), "replayed": replayed}
+        if method == "chats.list":
+            chats = [self.chat_object(g) for g in self.s["chats"]]
+            chats.sort(key=lambda c: c["last_message"]["sent"] if c["last_message"] else "", reverse=True)
+            before = params.get("before")
+            if before:
+                chats = [c for c in chats if c["last_message"] and c["last_message"]["sent"] < before]
+            limit = params.get("limit", 50)
+            return {"chats": chats[:limit], "more": len(chats) > limit}
+        if method == "messages.page":
+            chat = params.get("chat")
+            if chat not in self.s["chats"]:
+                raise Err("not_found", "no such chat")
+            msgs = sorted((m for m in self.s["messages"].values() if m["chat"] == chat), key=lambda m: m["rowid"])
+            if params.get("before_rowid") is not None:
+                msgs = [m for m in msgs if m["rowid"] < params["before_rowid"]]
+            limit = params.get("limit", 50)
+            return {"messages": msgs[-limit:], "more": len(msgs) > limit}
+        if method == "messages.search":
+            q = fold(params.get("query", ""))
+            msgs = [m for m in self.s["messages"].values()
+                    if q and q in fold(" ".join(p.get("text", "") for p in m["parts"]))
+                    and (not params.get("chat") or m["chat"] == params["chat"])]
+            msgs.sort(key=lambda m: m["sent"], reverse=True)
+            return {"messages": msgs[:params.get("limit", 50)]}
+        if method == "attachment.get":
+            blob = self.s["blobs"].get(params.get("guid"))
+            if blob is None:
+                raise Err("not_found", "no such attachment")
+            data = base64.b64decode(blob["data"])
+            offset = params.get("offset", 0)
+            chunk = data[offset:offset + CHUNK]
+            sha = hashlib.sha256(data).hexdigest()
+            if self.args.corrupt_attachments:
+                sha = "0" * 64
+            return {"size": len(data), "sha256": sha, "mime": blob["mime"], "offset": offset,
+                    "data": base64.b64encode(chunk).decode(), "done": offset + len(chunk) >= len(data)}
+        if method == "contact.photo":
+            key = params.get("contact_id") or params.get("chat")
+            photo = self.s["photos"].get(key)
+            if not photo:
+                return {"status": "none"}
+            if params.get("known_hash") == photo["hash"]:
+                return {"status": "unchanged"}
+            return {"status": "ok", "hash": photo["hash"], "mime": photo["mime"], "data": photo["data"]}
+        if method == "typing.set":
+            return {"state": "best_effort"}
+        if method in ("send.text", "send.file", "react", "reply", "edit", "unsend", "chat.markRead",
+                      "send.file.chunk"):
+            return self.write_method(method, params, req)
+        raise Err("bad_request", "unknown method " + str(method), -32601)
+
+    def write_method(self, method, params, req):
+        cid = params.get("client_id")
+        if method == "send.file.chunk":
+            return self.chunk(params, req)
+        if not cid:
+            raise Err("bad_request", "client_id missing", -32602)
+        if cid in self.s["client_ids"]:
+            return self.s["client_ids"][cid]
+        state = self.s["caps"].get(method, "not_built")
+        if state != "ok":
+            raise Err("unavailable", "%s is %s" % (method, state), data={"reason": state})
+        if method == "send.file":
+            self.uploads[cid] = {"params": params, "data": b""}
+            return {"state": "receiving"}
+        result = self.perform(method, params)
+        self.s["client_ids"][cid] = result
+        self.save()
+        if self.args.drop_before_reply == method and not self.s.get("dropped"):
+            # The write happened, but the answer never reaches the app.
+            self.s["dropped"] = True
+            self.save()
+            sys.stdout.flush()
+            os._exit(0)
+        return result
+
+    def perform(self, method, p):
+        msgs = self.s["messages"]
+        if method in ("send.text", "reply"):
+            if p.get("chat") not in self.s["chats"]:
+                raise Err("not_found", "no such chat")
+            extra = {}
+            if method == "reply":
+                extra = {"reply_to": {"guid": p["guid"], "part": p.get("part", 0)}}
+                if p["guid"] in msgs:
+                    msgs[p["guid"]]["thread_reply_count"] += 1
+            m = self.new_message(p["chat"], True, p.get("text"), **extra)
+            if self.args.drop_before_reply == method and not self.s.get("dropped"):
+                # Logged, so a resubscribe replays it, but not streamed.
+                self.s["seq"] += 1
+                self.s["events"].append({"seq": self.s["seq"], "method": "message.added",
+                                         "params": {"chat": m["chat"], "message": m, "cursor": str(self.s["seq"])}})
+            else:
+                self.added(m)
+            return {"state": "confirmed", "message": m}
+        target = msgs.get(p.get("guid"))
+        if method == "chat.markRead":
+            chat = self.s["chats"].get(p.get("chat"))
+            if not chat:
+                raise Err("not_found", "no such chat")
+            chat["unread"] = 0
+            self.event("chat.changed", {"chat": self.chat_object(p["chat"])})
+            return {"state": "confirmed", "message": None}
+        if not target:
+            raise Err("not_found", "no such message")
+        if method == "react":
+            r = [x for x in target["reactions"] if not (x["from_me"] and x["part"] == p.get("part", 0))]
+            if not p.get("remove"):
+                r.append({"kind": p["kind"], "emoji": p.get("emoji"), "part": p.get("part", 0), "from_me": True,
+                          "sender": None, "at": self.now()})
+            target["reactions"] = r
+            what = "reactions"
+        elif method == "edit":
+            part = p.get("part", 0)
+            old = target["parts"][part].get("text", "")
+            if len([e for e in target["edits"] if e["part"] == part]) >= 5:
+                raise Err("refused", "Messages allows 5 edits")
+            target["edits"].append({"part": part, "text": old, "at": self.now()})
+            target["parts"][part]["text"] = p["text"]
+            what = "edit"
+        elif method == "unsend":
+            target["unsent_parts"].append(p.get("part", 0))
+            what = "unsend"
+        self.event("message.changed", {"chat": target["chat"], "guid": target["guid"], "what": what,
+                                       "message": target})
+        return {"state": "confirmed", "message": target}
+
+    def chunk(self, p, req):
+        cid = p.get("client_id")
+        if cid in self.s["client_ids"]:
+            return self.s["client_ids"][cid]
+        up = self.uploads.get(cid)
+        if not up:
+            raise Err("not_found", "no upload for that client_id")
+        if p.get("offset") != len(up["data"]):
+            raise Err("bad_request", "chunk out of order", -32602)
+        up["data"] += base64.b64decode(p.get("data", ""))
+        params = up["params"]
+        if len(up["data"]) < params["size"]:
+            return {"state": "receiving", "received": len(up["data"])}
+        if hashlib.sha256(up["data"]).hexdigest() != params["sha256"]:
+            raise Err("bad_request", "sha256 mismatch", -32602)
+        guid = "att-%s" % cid[:8]
+        mime = "image/png" if params["name"].lower().endswith(".png") else "application/octet-stream"
+        self.s["blobs"][guid] = {"mime": mime, "data": base64.b64encode(up["data"]).decode()}
+        m = self.new_message(params["chat"], True, parts=[{"index": 0, "kind": "attachment", "attachment": {
+            "guid": guid, "name": params["name"], "mime": mime, "uti": "", "size": params["size"], "width": 0,
+            "height": 0, "duration": None, "is_sticker": False, "is_voice": False, "available": True}}])
+        self.added(m)
+        result = {"state": "confirmed", "message": m}
+        self.s["client_ids"][cid] = result
+        self.save()
+        return result
+
+    # Control -------------------------------------------------------------------
+    def poll_control(self):
+        if not self.args.control:
+            return
+        inject = os.path.join(self.args.control, "inject")
+        if not os.path.isdir(inject):
+            return
+        for name in sorted(os.listdir(inject)):
+            path = os.path.join(inject, name)
+            if not name.endswith(".json"):
+                continue
+            try:
+                with open(path) as f:
+                    cmd = json.load(f)
+            except (OSError, ValueError):
+                continue
+            os.remove(path)
+            self.apply(cmd)
+
+    def apply(self, cmd):
+        kind = cmd.get("cmd")
+        if kind == "incoming":
+            m = self.new_message(cmd["chat"], False, cmd["text"], cmd.get("sender") or sender_for(self.s, cmd["chat"]))
+            self.added(m)
+        elif kind == "capabilities":
+            self.s["caps"] = {**self.s["caps"], **cmd["capabilities"]}
+            self.save()
+            self.notify("capabilities.changed", {"capabilities": self.s["caps"]})
+        elif kind == "typing":
+            self.notify("typing", {"chat": cmd["chat"], "active": cmd.get("active", True)})
+        elif kind == "exit":
+            sys.stdout.flush()
+            os._exit(0)
+
+    def serve(self):
+        if self.args.fail:
+            sys.stderr.write(self.args.fail + "\n")
+            sys.stderr.flush()
+            sys.exit(255)
+        sel = selectors.DefaultSelector()
+        fd = sys.stdin.buffer.fileno()
+        sel.register(fd, selectors.EVENT_READ)
+        buf = b""
+        while True:
+            for _ in sel.select(timeout=0.1):
+                chunk = os.read(fd, 1 << 20)
+                if not chunk:
+                    return  # stdin closed: banterd exits.
+                buf += chunk
+                while b"\n" in buf:
+                    line, buf = buf.split(b"\n", 1)
+                    if line.strip():
+                        self.dispatch(line)
+            self.poll_control()
+
+    def dispatch(self, line):
+        try:
+            req = json.loads(line)
+        except ValueError:
+            self.write({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error",
+                                                               "data": {"kind": "bad_request"}}})
+            return
+        self.log(req)
+        try:
+            result = self.handle(req)
+            self.write({"jsonrpc": "2.0", "id": req.get("id"), "result": result})
+        except Err as e:
+            self.write({"jsonrpc": "2.0", "id": req.get("id"),
+                        "error": {"code": e.code, "message": e.message, "data": dict(e.data, kind=e.kind)}})
+
+
+class Err(Exception):
+    def __init__(self, kind, message, code=-32000, data=None):
+        self.kind, self.message, self.code, self.data = kind, message, code, data or {}
+
+
+def fold(s):
+    import unicodedata
+    return "".join(c for c in unicodedata.normalize("NFD", s) if unicodedata.category(c) != "Mn").casefold()
+
+
+def person(key):
+    if key is None:
+        return None
+    if key.startswith("+") and key not in PEOPLE:
+        return {"handle": key, "contact_id": "handle:" + key, "name": None, "photo_hash": None}
+    name, handle, colors = PEOPLE[key]
+    return {"handle": handle, "contact_id": "C-" + key, "name": name,
+            "photo_hash": hashlib.sha256(avatar_svg(colors)).hexdigest() if colors else None}
+
+
+def sender_for(s, chat):
+    c = s["chats"][chat]
+    return c["participants"][0]["contact_id"][2:] if c["participants"][0]["contact_id"].startswith("C-") else c["participants"][0]["handle"]
+
+
+def seed(now):
+    s = {"db_id": "fake-db-1", "seq": 0, "rowid": 384000, "events": [], "chats": {}, "messages": {},
+         "client_ids": {}, "caps": dict(ALL_OK), "photos": {}, "blobs": {}}
+    for key, (_, _, colors) in PEOPLE.items():
+        if colors:
+            data = avatar_svg(colors)
+            s["photos"]["C-" + key] = {"hash": hashlib.sha256(data).hexdigest(), "mime": "image/svg+xml",
+                                       "data": base64.b64encode(data).decode()}
+
+    def chat(guid, name, members, service="iMessage", group=False, unread=0):
+        participants = [person(m) for m in members]
+        photo = {"kind": "none", "hash": None}
+        if not group and participants[0]["photo_hash"]:
+            photo = {"kind": "contact", "hash": participants[0]["photo_hash"]}
+        s["chats"][guid] = {"chat": guid, "service": service, "is_group": group, "name": name,
+                            "participants": participants, "photo": photo, "unread": unread,
+                            "last_read": iso(now), "pinned": False}
+
+    def msg(chat_guid, when, from_me, text=None, sender=None, **extra):
+        s["rowid"] += 1
+        c = s["chats"][chat_guid]
+        m = {"guid": "seed-%d" % s["rowid"], "chat": chat_guid, "rowid": s["rowid"], "from_me": from_me,
+             "sender": None if from_me else person(sender or (c["participants"][0]["contact_id"][2:]
+                                                               if c["participants"][0]["contact_id"].startswith("C-")
+                                                               else c["participants"][0]["handle"])),
+             "service": c["service"], "sent": iso(when), "delivered": iso(when) if from_me else None, "read": None,
+             "parts": [{"index": 0, "kind": "text", "text": text, "mentions": [], "links": []}] if text else [],
+             "edits": [], "unsent_parts": [], "reply_to": None, "thread_reply_count": 0, "reactions": [],
+             "kind": "message", "group_event": None}
+        m.update(extra)
+        s["messages"][m["guid"]] = m
+        return m
+
+    def attachment(guid, name, mime, size, w, h, blob=None, blob_mime="image/svg+xml", **extra):
+        if blob is not None:
+            s["blobs"][guid] = {"mime": blob_mime, "data": base64.b64encode(blob).decode()}
+        a = {"guid": guid, "name": name, "mime": mime, "uti": "", "size": size, "width": w, "height": h,
+             "duration": None, "is_sticker": False, "is_voice": False, "available": True}
+        a.update(extra)
+        return {"index": 0, "kind": "attachment", "attachment": a}
+
+    today = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    at = lambda h, m, days=0: today - dt.timedelta(days=days) + dt.timedelta(hours=h, minutes=m)
+
+    chat("iMessage;-;saul", "Saul Navarro", ["saul"])
+    msg("iMessage;-;saul", at(18, 40, 53), False, "sauna after climbing?")
+    chat("iMessage;-;lena", "Lena Fischer", ["lena"])
+    msg("iMessage;-;lena", at(20, 15, 5), True, "happy birthday!! dinner on me when you're back")
+    chat("iMessage;+;climb", "Lena, Sam & 3 others", ["lena", "sam", "priya", "jonah", "maya"], group=True)
+    msg("iMessage;+;climb", at(18, 2, 77), False, "the new gym has a sauna but it's always full after 6", "sam")
+    msg("iMessage;+;climb", at(19, 30, 1), False, None, "sam",
+        parts=[attachment("att-wall", "IMG_5120.HEIC", "image/heic", 1803442, 4032, 3024, WALL_SVG)])
+    chat("SMS;-;+16285550193", "+1 (628) 555-0193", ["+16285550193"], service="SMS")
+    msg("SMS;-;+16285550193", at(9, 12, 3), False, "hey it's Theo from the gym, here's my number")
+    chat("iMessage;-;jonah", "Jonah Reyes", ["jonah"])
+    msg("iMessage;-;jonah", at(7, 50, 305), False, "cold plunge then sauna, trust me")
+    msg("iMessage;-;jonah", at(17, 5, 2), False, None,
+        parts=[attachment("att-voice", "Audio Message.caf", "audio/x-caf", 210000, 0, 0, is_voice=True, duration=42)])
+    chat("iMessage;-;priya", "Priya Raman", ["priya"])
+    msg("iMessage;-;priya", at(11, 20), True, "sent the deck, the pricing slide is still rough")
+    chat("SMS;-;72166", "72166", ["+72166"], service="SMS")
+    msg("SMS;-;72166", at(12, 58), False, "Your verification code is 418207. Don't share it.", "+72166")
+    chat("iMessage;-;dad", "Dad", ["dad"])
+    msg("iMessage;-;dad", at(13, 42), False, "drive safe, roads are icy past Truckee")
+    chat("iMessage;+;tahoe", "Tahoe crew", ["jonah", "priya", "lena"], group=True, unread=3)
+    msg("iMessage;+;tahoe", at(19, 4, 4), False, "ok I booked it. 3 bedrooms, hot tub AND a sauna, $212/night each split 4 ways", "priya")
+    msg("iMessage;+;tahoe", at(14, 4), False, "parking pass is in the group doc", "priya")
+    msg("iMessage;+;tahoe", at(14, 7), False, "I'll grab groceries on the way up", "lena")
+    msg("iMessage;+;tahoe", at(14, 9), False, "who's bringing the second cooler, mine has a crack in it", "jonah")
+
+    maya = "iMessage;-;maya.okafor@icloud.com"
+    chat(maya, "Maya Okafor", ["maya"])
+    msg(maya, at(13, 58), False, "are we still doing tahoe this weekend or did the snow kill it")
+    msg(maya, at(13, 59), True, "still on. chains are in the trunk")
+    msg(maya, at(14, 1), False, None, parts=[attachment("att-cabin", "IMG_4417.HEIC", "image/heic", 2412331, 4032, 3024, CABIN_SVG)])
+    sauna = msg(maya, at(14, 3), False, "the cabin has a sauna btw")
+    sauna["reactions"] = [{"kind": "love", "emoji": None, "part": 0, "from_me": True, "sender": None, "at": iso(at(14, 4))}]
+    msg(maya, at(14, 5), True, "ok that settles it")
+    leaving = msg(maya, at(14, 5) + dt.timedelta(seconds=20), True, "leaving at 6:30 tonight, I'll pick you up",
+                  read=iso(at(14, 6)))
+    leaving["edits"] = [{"part": 0, "text": "leaving at 6 tonight", "at": iso(at(14, 6))}]
+    msg(maya, at(14, 12), False, "can we make it 7? I have a 5:30 call that always runs long",
+        reply_to={"guid": leaving["guid"], "part": 0}, thread_reply_count=2)
+    msg(maya, at(14, 15), True, None, kind="unsent_notice")
+    msg(maya, now - dt.timedelta(seconds=50), True, "7 works. I'll grab coffee on the way", read=iso(now - dt.timedelta(seconds=30)))
+    return s
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--state", required=True)
+    ap.add_argument("--control")
+    ap.add_argument("--caps")
+    ap.add_argument("--now")
+    ap.add_argument("--fail")
+    ap.add_argument("--drop-before-reply")
+    ap.add_argument("--cursor-expired", action="store_true")
+    ap.add_argument("--corrupt-attachments", action="store_true")
+    ap.add_argument("--typing")
+    ap.add_argument("rest", nargs="*")
+    args = ap.parse_args()
+    fake = Fake(args)
+    if args.rest[:1] == ["inject-incoming"]:
+        chat, text = args.rest[1], args.rest[2]
+        sender = args.rest[3] if len(args.rest) > 3 else sender_for(fake.s, chat)
+        fake.added(fake.new_message(chat, False, text, sender))
+        return
+    if args.rest[:1] == ["set-caps"]:
+        fake.s["caps"] = {**fake.s["caps"], **json.loads(args.rest[1])}
+        fake.save()
+        return
+    if args.rest[:1] == ["seed"]:
+        return
+    fake.serve()
+
+
+if __name__ == "__main__":
+    main()

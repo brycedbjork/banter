@@ -8,6 +8,10 @@ public struct BanterPaths {
     public var support: String          // ~/Library/Application Support/banterd
     public var caches: String           // ~/Library/Caches/banterd
     public var pinning: String
+    /// Outgoing files wait here for Messages. Messages is sandboxed and fails a transfer
+    /// (error 25) for a file it can't read, such as one under Application Support; it reads
+    /// the Pictures folder. Messages copies each file into its own Attachments when it sends.
+    public var outbox: String
 
     public init(home: String = NSHomeDirectory()) {
         self.home = home
@@ -16,6 +20,7 @@ public struct BanterPaths {
         support = home + "/Library/Application Support/banterd"
         caches = home + "/Library/Caches/banterd"
         pinning = home + "/Library/Preferences/com.apple.messages.pinning.plist"
+        outbox = home + "/Pictures/.banterd-outbox"
     }
 
     public static func fromEnvironment() -> BanterPaths {
@@ -25,12 +30,12 @@ public struct BanterPaths {
         if let v = env["BANTERD_ADDRESSBOOK"] { p.addressBookRoot = v }
         if let v = env["BANTERD_SUPPORT"] { p.support = v }
         if let v = env["BANTERD_CACHES"] { p.caches = v }
+        if let v = env["BANTERD_OUTBOX"] { p.outbox = v }
         return p
     }
 
     public var runDir: String { support + "/run" }
     public var agentSocket: String { runDir + "/agent.sock" }
-    public var outbox: String { support + "/outbox" }
     public var clientIDs: String { support + "/client-ids.json" }
     public var variantCache: String { caches + "/variants" }
 

@@ -38,12 +38,13 @@ The core library and the tests also build on Linux (`swift test --package-path b
 macOS ties the Automation and Accessibility grants to the binary's code signature. An ad-hoc signature changes with every build, so the grants would reset each time. Sign with one identity and one identifier, every build:
 
 1. Check for an identity: `security find-identity -v -p codesigning`. If it lists one you want to use (an Apple Development or Developer ID certificate), skip to 4.
-2. Otherwise make a local one: Keychain Access › Certificate Assistant › Create a Certificate…, Name `banterd local signing`, Identity Type **Self Signed Root**, Certificate Type **Code Signing**, Create. It goes in your login keychain.
-3. If `security find-identity -v -p codesigning` doesn't list it, open the certificate in Keychain Access › Trust and set Code Signing to **Always Trust**.
-4. Sign, and check:
+2. Otherwise make a local one, in Terminal at the Mac: `banterd/scripts/make-signing-identity.sh`. (Or by hand: Keychain Access › Certificate Assistant › Create a Certificate…, Name `banterd local signing`, Identity Type **Self Signed Root**, Certificate Type **Code Signing**, Create.) It goes in your login keychain.
+3. `security find-identity -p codesigning` lists it as `CSSMERR_TP_NOT_TRUSTED`; sign with it by its SHA-1 from that list. The grants follow the designated requirement (identifier and certificate), not trust. If codesign refuses it, open the certificate in Keychain Access › Trust and set Code Signing to **Always Trust**.
+4. Sign, and check. The first time, macOS asks for your login keychain password ("codesign wants to access key"): enter it and click **Always Allow**, and later signs don't ask. Over SSH the login keychain is locked, so sign in Terminal at the Mac (or a shell started in your login session, such as a tmux server Terminal started):
 
    ```sh
-   codesign --force --sign "banterd local signing" --identifier dev.banter.banterd ~/.local/bin/banterd
+   id=$(security find-identity -p codesigning | awk '/"banterd local signing"/ { print $2; exit }')
+   codesign --force --sign "$id" --identifier dev.banter.banterd ~/.local/bin/banterd
    codesign -dv --verbose=2 ~/.local/bin/banterd    # Identifier=dev.banter.banterd, Authority=banterd local signing
    banterd doctor | plutil -extract signing json -o - -
    ```
@@ -70,8 +71,10 @@ With Messages open and you at the Mac (over SSH works, the prompts appear on the
 banterd grants
 ```
 
-- Accessibility: macOS opens System Settings › Privacy & Security › Accessibility. Turn on **banterd**.
+- Accessibility: click **Open System Settings** on the prompt, and in Privacy & Security › Accessibility turn on **banterd**. macOS asks for your password (or Touch ID) to change it.
 - Automation: "“banterd” wants access to control “Messages”". Click **Allow**. If you missed it, it's under System Settings › Privacy & Security › Automation › banterd › Messages.
+
+Both grants belong to the signature: sign with the stable identity before granting, or they reset at the next re-sign.
 
 Then `banterd doctor`: `agent.capabilities` should read `ok` for every method, and `agent.session` should show `accessibility_trusted: true` and `automation: "granted"`. Nothing else in banterd ever prompts: `doctor`, `serve` and `mcp` only look.
 

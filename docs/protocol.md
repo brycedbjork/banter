@@ -148,7 +148,7 @@ Every write carries a `client_id` (a UUID the app makes) so a retry after a drop
 
 **Sending a file.** `send.file` answers `{ "state": "receiving", "offset": N }`: N is how many bytes `banterd` already holds for that `client_id` (0 for a new upload, more after a reconnect), and the app sends `send.file.chunk` from there, at most 256 KiB of base64 each. Every chunk but the last answers `{ "state": "receiving", "offset": <next> }`. A chunk at the wrong offset answers `bad_request` with `data.expected_offset`. The last chunk is answered like any write, `{ "state": "confirmed", "message": Message }`, once the sha256 matches and the row appears; a sha256 mismatch answers `bad_request` and discards the upload.
 
-Outgoing files are staged in `~/Library/Application Support/banterd/outbox` and deleted once confirmed, or after a day.
+Outgoing files are staged in `~/Pictures/.banterd-outbox` (Messages is sandboxed and can't send a file from Application Support; it reads Pictures) and deleted once confirmed, or after a day. A transfer Messages marks failed answers `unconfirmed` at once, with `data.reason: "send_failed"`.
 
 ## Events
 

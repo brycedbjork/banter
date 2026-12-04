@@ -184,12 +184,16 @@ public final class Writes {
             _ = try agent.call("send.file", .object([("chat", t.json), ("path", .string(path))]), timeout: 60)
             return try wait("send.file") { s in
                 for r in try s.db.query("""
-                    SELECT m.guid, IFNULL(a.transfer_state, 0) AS ts FROM message m
+                    SELECT m.guid, IFNULL(a.transfer_state, 0) AS ts, IFNULL(m.error, 0) AS err FROM message m
                     JOIN chat_message_join j ON j.message_id = m.ROWID
                     JOIN message_attachment_join maj ON maj.message_id = m.ROWID JOIN attachment a ON a.ROWID = maj.attachment_id
                     WHERE j.chat_id = ? AND m.ROWID > ? AND m.is_from_me = 1 AND a.transfer_name = ? AND a.total_bytes = ?
-                    """, [.int(chatRowID), .int(since), .text(name), .int(size)]) where (r.int("ts") ?? 0) == 5 {
-                    if let g = r.string("guid"), let m = try s.message(guid: g) { return confirmed(m) }
+                    """, [.int(chatRowID), .int(since), .text(name), .int(size)]) {
+                    // Messages marks a transfer it couldn't make with state 6 and an error on the row.
+                    if (r.int("ts") ?? 0) == 6 || (r.int("err") ?? 0) != 0 {
+                        throw BanterError("unconfirmed", "Messages couldn't send the file (error \(r.int("err") ?? 0))", reason: "send_failed")
+                    }
+                    if (r.int("ts") ?? 0) == 5, let g = r.string("guid"), let m = try s.message(guid: g) { return confirmed(m) }
                 }
                 return nil
             }

@@ -7,6 +7,7 @@ final class FakeSender: MessageSender {
     var texts: [(String, String)] = []
     var files: [(String, String)] = []
     var writeRow = true
+    var failFiles = false
     let lock = NSLock()
     init(_ f: Fixture) { fixture = f }
 
@@ -21,7 +22,9 @@ final class FakeSender: MessageSender {
         files.append((chat.guid, path))
         let data = FileManager.default.contents(atPath: path) ?? Data()
         let m = try fixture.message(chat.guid, .init(fromMe: true))
-        try fixture.attach(m.rowid, guid: "OUT-" + UUID().uuidString, name: (path as NSString).lastPathComponent, mime: nil, uti: nil, data: data)
+        try fixture.attach(m.rowid, guid: "OUT-" + UUID().uuidString, name: (path as NSString).lastPathComponent, mime: nil, uti: nil, data: data,
+                           transferState: failFiles ? 6 : 5)
+        if failFiles { _ = try fixture.db.query("UPDATE message SET error = 25 WHERE ROWID = ?", [.int(m.rowid)]) }
     }
 }
 
@@ -228,6 +231,23 @@ final class WriteTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: f.paths.outbox + "/f-1"))
         // A late duplicate final chunk answers as the first did.
         XCTAssertEqual(try w.fileChunk(clientID: "f-1", offset: 0, data: Data())["state"]?.string, "confirmed")
+    }
+
+    func testFailedTransferAnswersAtOnce() throws {
+        let f = try Fixture()
+        let c = try f.standardCast()
+        let sender = FakeSender(f)
+        sender.failFiles = true
+        let w = writes(f, startAgent(f, sender: sender))
+        XCTAssertTrue(f.paths.outbox.hasSuffix("/Pictures/.banterd-outbox"))
+        let payload = Data("not really a jpeg".utf8)
+        _ = try w.beginFile(chat: c.benChat, name: "x.jpg", size: Int64(payload.count), sha256: SHA256.hex(payload), clientID: "x-1")
+        let started = Date()
+        XCTAssertThrowsError(try w.fileChunk(clientID: "x-1", offset: 0, data: payload)) { e in
+            XCTAssertEqual((e as? BanterError)?.kind, "unconfirmed")
+            XCTAssertEqual((e as? BanterError)?.reason, "send_failed")
+        }
+        XCTAssertLessThan(Date().timeIntervalSince(started), 5)
     }
 
     func testBadHashIsRejected() throws {

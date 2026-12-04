@@ -195,3 +195,12 @@ final class Fixture {
         return c
     }
 }
+
+extension Data {
+    init(hexString: String) {
+        var bytes: [UInt8] = []
+        var it = hexString.makeIterator()
+        while let a = it.next(), let b = it.next() { bytes.append(UInt8(String([a, b]), radix: 16)!) }
+        self.init(bytes)
+    }
+}

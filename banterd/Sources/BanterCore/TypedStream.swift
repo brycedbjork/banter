@@ -11,8 +11,10 @@ import Foundation
 // 0x83 introduces a raw float or double. 0x84 starts something new, 0x85 is nil, 0x86 ends an
 // object. Any other integer in a label position is a back-reference: label + 110 indexes a table.
 //
-// Two tables: shared strings (type encodings, class names, C strings) and objects (objects and
-// classes share it; an object takes its label before its class is read).
+// Two tables: shared strings (type encodings and class names) and labels, shared by objects,
+// classes and C strings (an object takes its label before its class is read). A C string ("*")
+// is 0x84 and a shared string, which takes the next label, or a label back to an earlier one;
+// NSNumber and NSValue archive their objCType this way.
 
 public final class TSClass {
     public let name: String
@@ -43,7 +45,7 @@ public indirect enum TSValue {
     case int(Int64)
     case double(Double)
     case bytes(Data)            // "+" (NSString's UTF-8) and byte arrays
-    case cString(String?)       // "*", "%", ":" shared strings
+    case cString(String?)       // "*" C strings, "%" and ":" shared strings
     case object(TSObject?)
     case classRef(TSClass?)
     case array([TSValue])
@@ -77,7 +79,7 @@ public struct TypedStreamDecoder {
     private let b: [UInt8]
     private var i = 0
     private var strings: [[UInt8]] = []
-    private enum Ref { case object(TSObject), cls(TSClass) }
+    private enum Ref { case object(TSObject), cls(TSClass), cString([UInt8]) }
     private var refs: [Ref] = []
     private var depth = 0
 
@@ -167,6 +169,20 @@ public struct TypedStreamDecoder {
         return strings[idx]
     }
 
+    private mutating func readCString() throws -> [UInt8]? {
+        let c = try peek()
+        if c == Self.tagNil { i += 1; return nil }
+        if c == Self.tagNew {
+            i += 1
+            let s = try readSharedString() ?? []
+            refs.append(.cString(s))
+            return s
+        }
+        let idx = Int(try readInt() + Self.labelBias)
+        guard idx >= 0, idx < refs.count, case .cString(let s) = refs[idx] else { throw fail("bad C string reference \(idx)") }
+        return s
+    }
+
     private mutating func readClass() throws -> TSClass? {
         let c = try peek()
         if c == Self.tagNil { i += 1; return nil }
@@ -206,6 +222,7 @@ public struct TypedStreamDecoder {
         switch refs[idx] {
         case .object(let o): return o
         case .cls: throw fail("object reference points at a class")
+        case .cString: throw fail("object reference points at a C string")
         }
     }
 
@@ -232,7 +249,9 @@ public struct TypedStreamDecoder {
             guard len >= 0, i + len <= b.count else { throw fail("bytes run past end") }
             defer { i += len }
             return .bytes(Data(b[i..<i + len]))
-        case UInt8(ascii: "*"), UInt8(ascii: "%"), UInt8(ascii: ":"):
+        case UInt8(ascii: "*"):
+            return .cString(try readCString().map { String(decoding: $0, as: UTF8.self) })
+        case UInt8(ascii: "%"), UInt8(ascii: ":"):
             return .cString(try readSharedString().map { String(decoding: $0, as: UTF8.self) })
         case UInt8(ascii: "c"), UInt8(ascii: "s"), UInt8(ascii: "i"), UInt8(ascii: "l"), UInt8(ascii: "q"), UInt8(ascii: "B"):
             return .int(try readInt())
@@ -400,7 +419,11 @@ public final class TypedStreamEncoder {
             case .bytes(let d):
                 writeInt(Int64(d.count))
                 out += [UInt8](d)
-            case .cString(let s): writeShared(s)
+            case .cString(let s):
+                // A C string ("*"): new, then its text as a shared string; it takes a label.
+                out.append(0x84)
+                writeShared(s)
+                nextLabel += 1
             case .object(let o): writeObject(o)
             case .double(let d):
                 out.append(0x83)

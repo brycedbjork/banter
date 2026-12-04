@@ -11,6 +11,23 @@ final class TypedStreamTests: XCTestCase {
         XCTAssertEqual(AttributedBody.decode(data)?.plainText, "hi")
     }
 
+    func testNumbersCarryLabelledCStrings() throws {
+        // Laid out as Messages writes it: each NSNumber archives its objCType as a C string
+        // (84, then the shared string "q"), and that C string takes a label, so later
+        // back-references count past it. Three runs: part 0, then part 1 as a new NSNumber,
+        // then part 1 again by reference to that number.
+        let hex = "040b73747265616d747970656481e803840140848484124e5341747472696275746564537472696e67008484084e534f626a656374008592848484084e53537472696e67019484012b1762616e74657220747970656473747265616d207465737486840269490107928484840c4e5344696374696f6e617279009484016901928496961d5f5f6b494d4d657373616765506172744174747269627574654e616d658692848484084e534e756d626572008484074e5356616c7565009484012a848401719d0086869702049284989901929992849b9c849d9d01868697030c92849899019299929f8686"
+        let body = try XCTUnwrap(AttributedBody.decode(Data(hexString: hex)))
+        XCTAssertEqual(body.plainText, "banter typedstream test")
+        XCTAssertEqual(body.runs.map { $0.attributes[AttributedBody.partKey] }, [.number(0), .number(1), .number(1)])
+        XCTAssertEqual(body.parts.map { $0.index }, [0, 1])
+        XCTAssertEqual(body.parts.map { $0.text }, ["banter ", "typedstream test"])
+        // The builder writes the same layout.
+        let built = AttributedBodyBuilder.archive([("hi", [.part(0)])])
+        XCTAssertTrue(built.hexString.contains("4e5356616c7565009484012a84840171"), built.hexString)
+        XCTAssertEqual(AttributedBody.decode(built)?.plainText, "hi")
+    }
+
     func testRoundTripPartsMentionsLinks() throws {
         let data = AttributedBodyBuilder.archive([
             ("Look ", [.part(0)]),

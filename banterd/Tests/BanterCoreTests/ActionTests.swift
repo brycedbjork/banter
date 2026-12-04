@@ -97,6 +97,9 @@ final class ActionTests: XCTestCase {
         s = ok; s.accessibilityTrusted = false
         XCTAssertEqual(Capability.compute(s, richBuilt: true)["edit"], "no_grant")
         XCTAssertEqual(Capability.compute(s, richBuilt: true)["send.file"], "ok")
+        s.screenLocked = true // locked and no grant: unlocking alone wouldn't help
+        XCTAssertEqual(Capability.compute(s, richBuilt: true)["react"], "no_grant")
+        XCTAssertEqual(Capability.compute(s, richBuilt: true)["send.text"], "unknown")
         s = ok; s.automation = .notDetermined
         XCTAssertEqual(Capability.compute(s, richBuilt: true)["send.text"], "no_grant")
         s = ok; s.messagesRunning = false; s.automation = .messagesNotRunning

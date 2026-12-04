@@ -86,7 +86,7 @@ extension Capability {
     /// - sends go through AppleScript: they need the Automation grant and Messages. Whether they
     ///   work while the screen is locked is untested (Q6), so a locked screen reports "unknown".
     /// - rich actions drive Messages' UI: they need Accessibility, Messages, and an unlocked
-    ///   console session that is ours.
+    ///   console session that is ours. Without the grant they say no_grant even while locked.
     public static func compute(_ s: SessionState, richBuilt: Bool) -> [String: String] {
         var caps: [String: String] = [:]
         let send: String
@@ -102,9 +102,11 @@ extension Capability {
         caps["send.text"] = send
         caps["send.file"] = send
         let rich: String
+        // A missing grant comes before a locked screen: AXIsProcessTrusted reads the same
+        // while locked, and unlocking alone wouldn't make these work.
         if !richBuilt { rich = "not_built" }
-        else if !s.onConsole || s.screenLocked { rich = "locked" }
         else if !s.accessibilityTrusted { rich = "no_grant" }
+        else if !s.onConsole || s.screenLocked { rich = "locked" }
         else if !s.messagesRunning { rich = "messages_down" }
         else { rich = "ok" }
         for m in richMethods { caps[m] = rich }

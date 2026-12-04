@@ -81,7 +81,7 @@ Backend::Backend(const Config &config, QObject *parent)
     m_chatModel = new RowsModel({"key", "guid", "name", "preview", "sms", "time", "unread", "photo1", "photo2",
                                  "glyph", "typing", "pinned", "isGroup", "service"},
                                 this);
-    m_threadModel = new RowsModel({"key", "type", "guid", "part", "fromMe", "text", "sender", "time", "sms",
+    m_threadModel = new RowsModel({"key", "type", "guid", "part", "fromMe", "text", "sender", "time", "sms", "link",
                                    "attachments", "reactions", "held", "edited", "editedWas", "replyQuote",
                                    "threadReplies", "receipt", "clientId", "sendState", "error", "rowid", "gapBefore"},
                                   this);
@@ -704,6 +704,39 @@ QList<QVariantMap> Backend::threadRows() const {
                 actionPart = index;
         }
 
+        // A link's preview: a card with its image on top, title and site below. A message that
+        // is only the link shows just the card.
+        QVariantMap link;
+        const QJsonObject preview = m.value("link_preview").toObject();
+        if (!preview.isEmpty() && !preview.value("url").toString().isEmpty()) {
+            auto thumbOf = [this](const QJsonValue &guid) {
+                const QString g = guid.toString();
+                if (g.isEmpty())
+                    return QString();
+                const QString path = m_cache->attachment(g, "thumb");
+                if (!path.isEmpty())
+                    return QUrl::fromLocalFile(path).toString();
+                if (m_live)
+                    fetchAttachment(g, "thumb");
+                return QString();
+            };
+            const QString url = preview.value("url").toString();
+            link = QVariantMap{{"url", url},
+                               {"title", preview.value("title").toString()},
+                               {"site", preview.value("site").toString()},
+                               {"hasImage", !preview.value("image").toString().isEmpty()},
+                               {"image", thumbOf(preview.value("image"))},
+                               {"icon", thumbOf(preview.value("icon"))}};
+            auto bare = [](QString u) {
+                u = u.trimmed();
+                while (u.endsWith('/'))
+                    u.chop(1);
+                return u;
+            };
+            if (bare(texts.join('\n')) == bare(url))
+                texts.clear();
+        }
+
         // Tapbacks: one chip per kind, naming the one person or counting them.
         QStringList chips;
         QHash<QString, QStringList> byKind;
@@ -757,6 +790,7 @@ QList<QVariantMap> Backend::threadRows() const {
                             {"time", shortTime(sent)},
                             {"sms", m.value("service").toString() == "SMS"},
                             {"attachments", attachments},
+                            {"link", link},
                             {"reactions", chips.join("  ")},
                             {"held", held.value(guid).isEmpty() ? QString()
                                                                 : tr("%1 held").arg(held.value(guid).join(' '))},
@@ -800,7 +834,7 @@ void Backend::rebuildThread() {
     // undefined.
     static const QVariantMap defaults{
         {"type", QString()}, {"guid", QString()}, {"part", 0}, {"fromMe", false}, {"text", QString()},
-        {"sender", QString()}, {"time", QString()}, {"sms", false}, {"attachments", QVariantList()},
+        {"sender", QString()}, {"time", QString()}, {"sms", false}, {"attachments", QVariantList()}, {"link", QVariantMap()},
         {"reactions", QString()}, {"held", QString()}, {"edited", false}, {"editedWas", QString()},
         {"replyQuote", QString()}, {"threadReplies", 0}, {"receipt", QString()}, {"clientId", QString()},
         {"sendState", QString()}, {"error", QString()}, {"rowid", 0}, {"gapBefore", false}};

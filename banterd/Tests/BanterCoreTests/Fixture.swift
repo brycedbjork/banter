@@ -28,7 +28,7 @@ final class Fixture {
               cache_has_attachments INTEGER DEFAULT 0, is_audio_message INTEGER DEFAULT 0, item_type INTEGER DEFAULT 0, other_handle INTEGER DEFAULT 0,
               group_title TEXT, group_action_type INTEGER DEFAULT 0, associated_message_guid TEXT, associated_message_type INTEGER DEFAULT 0,
               associated_message_emoji TEXT, message_summary_info BLOB, thread_originator_guid TEXT, thread_originator_part TEXT,
-              date_retracted INTEGER, date_edited INTEGER, part_count INTEGER);
+              date_retracted INTEGER, date_edited INTEGER, part_count INTEGER, balloon_bundle_id TEXT, payload_data BLOB);
             CREATE TABLE chat (ROWID INTEGER PRIMARY KEY AUTOINCREMENT, guid TEXT UNIQUE NOT NULL, style INTEGER, state INTEGER, properties BLOB,
               chat_identifier TEXT, service_name TEXT, room_name TEXT, display_name TEXT, group_id TEXT, last_read_message_timestamp INTEGER DEFAULT 0);
             CREATE TABLE handle (ROWID INTEGER PRIMARY KEY AUTOINCREMENT UNIQUE, id TEXT NOT NULL, service TEXT NOT NULL, UNIQUE (id, service));
@@ -114,6 +114,8 @@ final class Fixture {
         var threadPart: String? = nil
         var dateEdited: Int64? = nil
         var guid: String? = nil
+        var balloon: String? = nil
+        var payload: Data? = nil
     }
 
     @discardableResult
@@ -126,14 +128,14 @@ final class Fixture {
         _ = try db.query("""
             INSERT INTO message (guid, text, handle_id, attributedBody, service, date, date_read, date_delivered, is_from_me, is_read, is_finished,
               item_type, group_action_type, group_title, other_handle, associated_message_guid, associated_message_type, associated_message_emoji,
-              message_summary_info, thread_originator_guid, thread_originator_part, date_edited)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+              message_summary_info, thread_originator_guid, thread_originator_part, date_edited, balloon_bundle_id, payload_data)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, [.text(guid), m.text.map { .text($0) } ?? .null, .int(h), body.map { .blob($0) } ?? .null, .text(m.service), .int(date),
                   .int(m.dateRead ?? 0), .int(m.dateDelivered ?? 0), .int(m.fromMe ? 1 : 0), .int(m.isRead || m.fromMe ? 1 : 0),
                   .int(m.itemType), .int(m.groupActionType), m.groupTitle.map { .text($0) } ?? .null, .int(oh),
                   m.assocGUID.map { .text($0) } ?? .null, .int(m.assocType), m.assocEmoji.map { .text($0) } ?? .null,
                   m.summary.map { .blob($0) } ?? .null, m.threadGUID.map { .text($0) } ?? .null, m.threadPart.map { .text($0) } ?? .null,
-                  .int(m.dateEdited ?? 0)])
+                  .int(m.dateEdited ?? 0), m.balloon.map { .text($0) } ?? .null, m.payload.map { .blob($0) } ?? .null])
         let rowid = try db.scalarInt("SELECT last_insert_rowid()")!
         let cid = try db.scalarInt("SELECT ROWID FROM chat WHERE guid = ?", [.text(chatGUID)])!
         _ = try db.query("INSERT INTO chat_message_join VALUES (?, ?, ?)", [.int(cid), .int(rowid), .int(date)])

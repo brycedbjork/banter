@@ -91,6 +91,7 @@ public final class MessageStore {
                \(mcol("thread_originator_guid")) AS thread_originator_guid, \(mcol("thread_originator_part")) AS thread_originator_part,
                \(mcol("date_edited")) AS date_edited, \(mcol("date_retracted")) AS date_retracted,
                IFNULL(\(mcol("is_audio_message")), 0) AS is_audio_message,
+               \(mcol("balloon_bundle_id")) AS balloon_bundle_id, \(mcol("payload_data")) AS payload_data,
                h.id AS handle, oh.id AS other_handle_id,
                (SELECT c.guid FROM chat_message_join j JOIN chat c ON c.ROWID = j.chat_id WHERE j.message_id = m.ROWID LIMIT 1) AS chat_guid
         FROM message m
@@ -292,6 +293,14 @@ public final class MessageStore {
         let summary = SummaryInfo.decode(r.data("message_summary_info"))
         var retracted = Set(summary.retractedParts)
         if retracted.isEmpty, (r.int("date_retracted") ?? 0) > 0 { retracted = [0] }
+        var attachments = attachments
+        var linkPreview: JSON = .null
+        if r.string("balloon_bundle_id") == LinkPreview.balloonBundleID {
+            if let lp = LinkPreview.decode(r.data("payload_data")) { linkPreview = linkPreviewJSON(lp, guid: guid, attachments: attachments) }
+            // The preview's image and icon travel as .pluginPayloadAttachment files: they belong
+            // to the preview, not the message's parts.
+            attachments.removeAll { Self.isPluginPayload($0) }
+        }
         let parts = parts(row: r, attachments: attachments, retracted: retracted)
         let itemType = r.int("item_type") ?? 0
         var kind = "message"
@@ -331,6 +340,30 @@ public final class MessageStore {
             })),
             ("kind", .string(kind)),
             ("group_event", groupEvent),
+            ("link_preview", linkPreview),
+        ])
+    }
+
+    static func isPluginPayload(_ a: AttachmentRow) -> Bool {
+        (a.name ?? a.path ?? "").hasSuffix(".pluginPayloadAttachment")
+    }
+
+    /// A preview's image or icon index names one of the message's attachments: the one whose guid
+    /// is at_<index>_<message guid>, else the index-th in ROWID order. Only files on the Mac count.
+    func linkPreviewJSON(_ lp: LinkPreview, guid: String, attachments: [AttachmentRow]) -> JSON {
+        func attachment(_ index: Int?) -> JSON {
+            guard let i = index else { return .null }
+            let a = attachments.first { $0.guid == "at_\(i)_\(guid)" } ?? (i < attachments.count ? attachments[i] : nil)
+            guard let a, let p = a.path, FileManager.default.isReadableFile(atPath: p) else { return .null }
+            return .string(a.guid)
+        }
+        return .object([
+            ("url", .string(lp.url)),
+            ("title", .str(lp.title)),
+            ("site", .str(lp.site)),
+            ("summary", .str(lp.summary)),
+            ("image", attachment(lp.imageIndex)),
+            ("icon", attachment(lp.iconIndex)),
         ])
     }
 
@@ -442,7 +475,7 @@ public final class MessageStore {
         var photo: JSON = .object([("kind", .string("none")), ("hash", .null)])
         if isGroup, let g = groupPhotoGUID(c.properties),
            let a = try db.query("SELECT guid, total_bytes FROM attachment WHERE guid = ?", [.text(g)]).first {
-            photo = .object([("kind", .string("group")), ("hash", .string(String(SHA256.hex("\(g)|\(a.int("total_bytes") ?? 0)").prefix(32))))])
+            photo = .object([("kind", .string("group")), ("hash", .string(photoHashVersion(String(SHA256.hex("\(g)|\(a.int("total_bytes") ?? 0)").prefix(32)))))])
         } else if !isGroup, let h = handles.first, let ct = contacts.contact(forHandle: h), let hash = ct.photoHash {
             photo = .object([("kind", .string("contact")), ("hash", .string(hash))])
         }
@@ -461,7 +494,7 @@ public final class MessageStore {
         let lastRead = (c.lastRead ?? 0) > 0 ? AppleTime.iso(chatDB: c.lastRead) : nil
         return .object([
             ("chat", .string(c.guid)),
-            ("service", .string(c.service ?? "iMessage")),
+            ("service", .string(try service(of: c))),
             ("is_group", .bool(isGroup)),
             ("name", .string(name)),
             ("participants", .array(people)),
@@ -471,6 +504,20 @@ public final class MessageStore {
             ("last_read", .str(lastRead)),
             ("pinned", .bool(isPinned)),
         ])
+    }
+
+    /// The service the chat is on now. chat.service_name keeps whatever the chat started on (a chat
+    /// that once fell back to SMS stays "SMS"), so this reads its recent messages instead: the
+    /// newest of ours among the last 20, else the newest of theirs, else service_name.
+    func service(of c: ChatRow) throws -> String {
+        let rows = try db.query("""
+            SELECT m.service, m.is_from_me FROM chat_message_join j JOIN message m ON m.ROWID = j.message_id
+            WHERE j.chat_id = ? AND \(visibleFilter) AND IFNULL(\(mcol("item_type")), 0) = 0 AND m.service IS NOT NULL AND m.service != ''
+            ORDER BY j.message_date DESC, m.ROWID DESC LIMIT 20
+            """, [.int(c.rowid)])
+        if let mine = rows.first(where: { $0.bool("is_from_me") })?.string("service") { return mine }
+        if let newest = rows.first?.string("service") { return newest }
+        return c.service ?? "iMessage"
     }
 
     func groupPhotoGUID(_ props: Data?) -> String? {
@@ -541,7 +588,14 @@ public final class MessageStore {
             throw BanterError.notFound("no attachment \(guid)")
         }
         guard let fn = r.string("filename") else { throw BanterError("not_found", "attachment \(guid) isn't downloaded to the Mac") }
-        let mime = Media.mime(uti: r.string("uti"), mime: r.string("mime_type"), name: r.string("transfer_name") ?? fn)
+        var mime = Media.mime(uti: r.string("uti"), mime: r.string("mime_type"), name: r.string("transfer_name") ?? fn)
+        if mime == "application/octet-stream" {
+            // A link preview's image or icon (.pluginPayloadAttachment) names no type: sniff it.
+            let fh = FileHandle(forReadingAtPath: paths.expand(fn))
+            let head = (try? fh?.read(upToCount: 16)) ?? nil
+            try? fh?.close()
+            if let head, imageMime(head) != "application/octet-stream" { mime = imageMime(head) }
+        }
         do {
             return try variants.file(guid: guid, source: paths.expand(fn), mime: mime, variant: variant)
         } catch let e as MediaError {
@@ -557,7 +611,7 @@ public final class MessageStore {
         guard let c = try chatRow(guid: chat), let g = groupPhotoGUID(c.properties),
               let a = try db.query("SELECT filename, total_bytes FROM attachment WHERE guid = ?", [.text(g)]).first,
               let fn = a.string("filename"), let data = FileManager.default.contents(atPath: paths.expand(fn)) else { return nil }
-        return (data, String(SHA256.hex("\(g)|\(a.int("total_bytes") ?? 0)").prefix(32)))
+        return (data, photoHashVersion(String(SHA256.hex("\(g)|\(a.int("total_bytes") ?? 0)").prefix(32))))
     }
 }
 

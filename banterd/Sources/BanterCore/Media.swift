@@ -152,6 +152,93 @@ public enum Media {
     }
 }
 
+/// A photo for contact.photo: one of the images AddressBook or Messages holds for a person or
+/// group, with AddressBook's crop rect when it has one (pixels, origin at the bottom left).
+public struct PhotoSource {
+    public var data: Data
+    public var crop: (x: Int, y: Int, width: Int, height: Int)?
+    public init(data: Data, crop: (x: Int, y: Int, width: Int, height: Int)? = nil) { self.data = data; self.crop = crop }
+
+    /// "{{x, y}, {w, h}}" as AddressBook's ZCROPRECT stores it; nil when empty or unreadable.
+    public static func parseCrop(_ s: String?) -> (x: Int, y: Int, width: Int, height: Int)? {
+        guard let s else { return nil }
+        let nums = s.split(whereSeparator: { !"-0123456789.".contains($0) }).compactMap { Double($0) }.map { Int($0.rounded()) }
+        guard nums.count == 4, nums[2] > 0, nums[3] > 0, nums[0] >= 0, nums[1] >= 0 else { return nil }
+        return (nums[0], nums[1], nums[2], nums[3])
+    }
+}
+
+extension Media {
+    /// The square JPEG banter shows for a person or group: the first source that isn't a circle
+    /// baked onto a square, else the first source with its circle filled out to the corners
+    /// (PhotoSquare). At most maxPixels on a side (1024 when nil).
+    public static func squarePhoto(_ sources: [PhotoSource], maxPixels: Int?) throws -> Data {
+        #if canImport(ImageIO)
+        var first: RGBAImage?
+        for s in sources {
+            guard let img = rgba(s, maxPixels: maxPixels ?? 1024) else { continue }
+            if !PhotoSquare.hasCircleCorners(img) { return try encodeJPEG(cgImage(img)) }
+            if first == nil { first = img }
+        }
+        guard let img = first else { throw MediaError.unreadable("photo") }
+        return try encodeJPEG(cgImage(PhotoSquare.squared(img)))
+        #else
+        throw MediaError.unsupported("image conversion needs ImageIO (macOS)")
+        #endif
+    }
+
+    #if canImport(ImageIO)
+    /// Decodes, orients, crops (the crop rect, or the centre square) and scales to at most
+    /// maxPixels, as straight-alpha RGBA.
+    static func rgba(_ s: PhotoSource, maxPixels: Int) -> RGBAImage? {
+        guard let src = CGImageSourceCreateWithData(s.data as CFData, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+              let pw = props[kCGImagePropertyPixelWidth] as? Int, let ph = props[kCGImagePropertyPixelHeight] as? Int else { return nil }
+        let opts: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true,
+                                     kCGImageSourceCreateThumbnailWithTransform: true,
+                                     kCGImageSourceThumbnailMaxPixelSize: max(pw, ph)]
+        guard let whole = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) else { return nil }
+        let w = whole.width, h = whole.height
+        var rect = CGRect(x: (w - min(w, h)) / 2, y: (h - min(w, h)) / 2, width: min(w, h), height: min(w, h))
+        if let c = s.crop {
+            // AddressBook's origin is the bottom left; CGImage's is the top left.
+            let r = CGRect(x: c.x, y: h - c.y - c.height, width: c.width, height: c.height)
+            if r.minX >= 0, r.minY >= 0, r.maxX <= CGFloat(w), r.maxY <= CGFloat(h) { rect = r }
+        }
+        guard let cropped = whole.cropping(to: rect.integral) else { return nil }
+        let n = max(1, min(maxPixels, max(cropped.width, cropped.height)))
+        var buf = [UInt8](repeating: 0, count: n * n * 4)
+        let ok: Bool = buf.withUnsafeMutableBytes { raw in
+            guard let ctx = CGContext(data: raw.baseAddress, width: n, height: n, bitsPerComponent: 8, bytesPerRow: n * 4,
+                                      space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return false }
+            ctx.interpolationQuality = .high
+            ctx.draw(cropped, in: CGRect(x: 0, y: 0, width: n, height: n))
+            return true
+        }
+        guard ok else { return nil }
+        // Premultiplied to straight alpha.
+        for i in stride(from: 0, to: buf.count, by: 4) {
+            let a = Int(buf[i + 3])
+            guard a > 0, a < 255 else { continue }
+            for k in 0..<3 { buf[i + k] = UInt8(min(255, (Int(buf[i + k]) * 255 + a / 2) / a)) }
+        }
+        return RGBAImage(width: n, height: n, pixels: buf)
+    }
+
+    /// An opaque RGBA image as a CGImage.
+    static func cgImage(_ img: RGBAImage) throws -> CGImage {
+        let data = Data(img.pixels) as CFData
+        guard let provider = CGDataProvider(data: data),
+              let cg = CGImage(width: img.width, height: img.height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: img.width * 4,
+                               space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
+                               provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent) else {
+            throw MediaError.unsupported("photo bitmap")
+        }
+        return cg
+    }
+    #endif
+}
+
 /// A file ready to be served in chunks: where it is, its size and hash.
 public struct ServedFile {
     public var path: String

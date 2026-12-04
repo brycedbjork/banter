@@ -35,6 +35,7 @@ const QString Fake = BANTER_SOURCE "/tests/fake/fake-banterd";
 const QString Maya = "iMessage;-;maya.okafor@icloud.com";
 const QString Tahoe = "iMessage;+;tahoe";
 const QString Dad = "iMessage;-;dad";
+const QString Climb = "iMessage;+;climb";
 
 bool write(const QString &path, const QByteArray &contents) {
     QFile file(path);
@@ -107,6 +108,14 @@ int localMessagesWithText(Store *store, const QString &chat, const QString &text
 
 QVariantMap lastRow(RowsModel *model) {
     return model->count() ? model->rows().last() : QVariantMap();
+}
+
+int rowWithText(Backend &backend, const QString &text) {
+    const auto &rows = backend.threadModel()->rows();
+    for (int i = 0; i < rows.size(); ++i)
+        if (rows.at(i).value("text").toString() == text)
+            return i;
+    return -1;
 }
 
 bool waitLive(Backend &backend, int timeout = 15000) {
@@ -967,6 +976,43 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(corrupt.requests("attachment.get").size() > 0, 10000);
         QTest::qWait(800);
         QVERIFY(other.cache()->attachment("att-cabin", "thumb").isEmpty());
+    }
+
+    void showsLinkPreviewsAsCards() {
+        FakeMac mac;
+        Backend backend(mac.config());
+        backend.notifier()->setEnabled(false);
+        backend.start();
+        QVERIFY(waitLive(backend));
+        backend.openChat(Climb);
+        // A message that is only the link shows just the card, with its image and icon.
+        int onlyLink = -1;
+        QTRY_VERIFY_WITH_TIMEOUT((onlyLink = [&] {
+            for (int i = 0; i < backend.threadModel()->count(); ++i)
+                if (backend.threadModel()->get(i).value("link").toMap().value("url") == "https://trails.example.com/ridge-loop")
+                    return i;
+            return -1;
+        }()) >= 0, 10000);
+        QVariantMap row = backend.threadModel()->get(onlyLink);
+        QCOMPARE(row.value("text").toString(), QString());
+        QCOMPARE(row.value("link").toMap().value("title").toString(), QString("Ridge Loop: 9 miles, two lakes, one long climb"));
+        QCOMPARE(row.value("link").toMap().value("site").toString(), QString("Example Trails"));
+        QVERIFY(row.value("link").toMap().value("hasImage").toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.cache()->attachment("att-trail", "thumb").isEmpty(), 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.cache()->attachment("att-trail-icon", "thumb").isEmpty(), 10000);
+        QTRY_VERIFY(!backend.threadModel()->get(onlyLink).value("link").toMap().value("image").toString().isEmpty());
+        // Text around the link stays; a preview without an image is a text-only card.
+        int withText = rowWithText(backend, "parking's here https://parks.example.org/north-lot");
+        QVERIFY(withText >= 0);
+        row = backend.threadModel()->get(withText);
+        QCOMPARE(row.value("link").toMap().value("url").toString(), QString("https://parks.example.org/north-lot"));
+        QVERIFY(!row.value("link").toMap().value("hasImage").toBool());
+        QVERIFY(row.value("link").toMap().value("image").toString().isEmpty());
+        // Ordinary messages carry no card, and replies and tapbacks are offered for links.
+        QVERIFY(backend.threadModel()->get(rowWithText(backend, "the new gym has a sauna but it's always full after 6")).value("link").toMap().isEmpty());
+        const QVariantMap actions = backend.messageActions(backend.threadModel()->get(onlyLink).value("guid").toString());
+        QVERIFY(actions.value("reactAvailable").toBool());
+        QVERIFY(actions.value("replyAvailable").toBool());
     }
 
     void sendsAFileInChunks() {

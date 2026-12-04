@@ -14,6 +14,7 @@ Item {
     required property string sender
     required property bool sms
     required property var attachments
+    required property var link
     required property string reactions
     required property string held
     required property bool edited
@@ -32,6 +33,7 @@ Item {
     signal pickAction(string action, var argument)
 
     readonly property bool isBubble: type === "message" || type === "pending"
+    readonly property bool hasLink: type === "message" && !!link && !!link.url
     readonly property real maxWidth: Math.max(160, width * 0.68)
     readonly property color bubbleColor: !fromMe ? theme.recv : sms ? theme.green : theme.accent
     readonly property color bubbleText: !fromMe ? theme.fg : sms ? theme.onGreen : theme.onAccent
@@ -155,44 +157,138 @@ Item {
 
         Item {
             id: bubbleSlot
-            visible: row.isBubble && !!row.text
+            visible: row.isBubble && (!!row.text || row.hasLink)
             anchors.right: row.fromMe ? parent.right : undefined
-            width: bubble.width
-            height: bubble.height
+            width: stack.width
+            height: stack.height
 
-            Rectangle {
-                id: bubble
-                width: Math.min(body.implicitWidth, row.maxWidth - 24) + 24
-                height: body.height + 18
-                color: row.type === "pending" && row.sendState !== "sending" ? "transparent" : row.bubbleColor
-                opacity: row.type === "pending" && row.sendState === "sending" ? 0.7 : 1
-                border.color: row.sendState === "failed" ? theme.red : "transparent"
-                border.width: row.sendState === "failed" ? 1 : 0
+            // The text bubble, then a link's preview card below it.
+            Column {
+                id: stack
+                spacing: 4
+                width: Math.max(bubble.visible ? bubble.width : 0, card.visible ? card.width : 0)
 
-                Text {
-                    id: body
-                    x: 12
-                    y: 9
-                    width: Math.min(implicitWidth, row.maxWidth - 24)
-                    text: row.text
-                    wrapMode: Text.Wrap
-                    textFormat: Text.PlainText
-                    color: row.type === "pending" && row.sendState !== "sending" ? theme.fg : row.bubbleText
-                    font.family: theme.font
-                    font.pixelSize: 14
-                    lineHeight: 1.1
+                Rectangle {
+                    id: bubble
+                    visible: !!row.text
+                    x: row.fromMe ? stack.width - width : 0
+                    width: Math.min(body.implicitWidth, row.maxWidth - 24) + 24
+                    height: body.height + 18
+                    color: row.type === "pending" && row.sendState !== "sending" ? "transparent" : row.bubbleColor
+                    opacity: row.type === "pending" && row.sendState === "sending" ? 0.7 : 1
+                    border.color: row.sendState === "failed" ? theme.red : "transparent"
+                    border.width: row.sendState === "failed" ? 1 : 0
+
+                    Text {
+                        id: body
+                        x: 12
+                        y: 9
+                        width: Math.min(implicitWidth, row.maxWidth - 24)
+                        text: row.text
+                        wrapMode: Text.Wrap
+                        textFormat: Text.PlainText
+                        color: row.type === "pending" && row.sendState !== "sending" ? theme.fg : row.bubbleText
+                        font.family: theme.font
+                        font.pixelSize: 14
+                        lineHeight: 1.1
+                    }
+
+                    DashedBox {
+                        visible: row.dashed
+                        anchors.fill: parent
+                    }
                 }
-            }
 
-            DashedBox {
-                visible: row.dashed
-                anchors.fill: bubble
+                // Square like the rest of banter: the image on top, title and site below.
+                // Links Messages has no image for show the text alone.
+                Rectangle {
+                    id: card
+                    objectName: "linkCard"
+                    visible: row.hasLink
+                    x: row.fromMe ? stack.width - width : 0
+                    width: Math.min(320, row.maxWidth)
+                    height: cardColumn.height
+                    color: theme.recv
+                    border.color: theme.line
+                    border.width: 1
+
+                    Column {
+                        id: cardColumn
+                        width: parent.width
+
+                        Rectangle {
+                            visible: row.hasLink && row.link.hasImage
+                            x: 1; y: 1
+                            width: parent.width - 2
+                            height: Math.round(width / 1.91)
+                            color: theme.deep
+                            Image {
+                                anchors.fill: parent
+                                source: row.hasLink ? row.link.image || "" : ""
+                                sourceSize: Qt.size(parent.width * 2, parent.height * 2)
+                                fillMode: Image.PreserveAspectCrop
+                                asynchronous: true
+                            }
+                        }
+
+                        Column {
+                            x: 12
+                            width: parent.width - 24
+                            topPadding: 9
+                            bottomPadding: 10
+                            spacing: 3
+
+                            Text {
+                                width: parent.width
+                                text: row.hasLink ? (row.link.title || row.link.url) : ""
+                                wrapMode: Text.Wrap
+                                maximumLineCount: 2
+                                elide: Text.ElideRight
+                                textFormat: Text.PlainText
+                                color: theme.fg
+                                font.family: theme.font
+                                font.pixelSize: 14
+                                font.weight: Font.DemiBold
+                            }
+
+                            Row {
+                                spacing: 6
+                                width: parent.width
+                                Image {
+                                    id: siteIcon
+                                    visible: row.hasLink && !!row.link.icon
+                                    width: 14; height: 14
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    source: row.hasLink ? row.link.icon || "" : ""
+                                    sourceSize: Qt.size(28, 28)
+                                    fillMode: Image.PreserveAspectFit
+                                    asynchronous: true
+                                }
+                                Text {
+                                    width: parent.width - (siteIcon.visible ? 20 : 0)
+                                    text: row.hasLink ? (row.link.site || row.link.url) : ""
+                                    elide: Text.ElideRight
+                                    textFormat: Text.PlainText
+                                    color: theme.muted
+                                    font.family: theme.font
+                                    font.pixelSize: 12
+                                }
+                            }
+                        }
+                    }
+
+                    MouseArea {
+                        anchors.fill: parent
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: Qt.openUrlExternally(row.link.url)
+                    }
+                }
             }
 
             // The picked message is outlined, as on the canvas.
             Rectangle {
                 visible: row.picked
-                anchors.fill: bubble
+                anchors.fill: stack
                 anchors.margins: -4
                 color: "transparent"
                 border.color: theme.fg
@@ -209,11 +305,11 @@ Item {
             // Tapbacks ride on the bubble's top corner.
             Row {
                 visible: !!row.reactions || !!row.held
-                anchors.bottom: bubble.top
+                anchors.bottom: stack.top
                 anchors.bottomMargin: -10
-                anchors.right: row.fromMe ? undefined : bubble.right
+                anchors.right: row.fromMe ? undefined : stack.right
                 anchors.rightMargin: -12
-                anchors.left: row.fromMe ? bubble.left : undefined
+                anchors.left: row.fromMe ? stack.left : undefined
                 anchors.leftMargin: -12
                 spacing: 4
                 Rectangle {

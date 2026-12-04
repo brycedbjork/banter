@@ -43,8 +43,20 @@ final class FakeUI: MessagesUI {
     func actionNames(_ el: El) -> [String] { el.actions }
     func perform(_ el: El, action: String) throws {
         log.append("perform \(action.split(separator: "\n").first ?? "")")
-        if action.hasPrefix("Name:Reply") || action.hasPrefix("Name:Edit") { replyField.value = "" ; focused = replyField }
+        if action.hasPrefix("Name:Reply") {
+            if replyActionWorks { replyOpen = true; replyField.value = ""; focused = replyField }
+        } else if focusAfterPerform, action.hasPrefix("Name:Edit") { replyField.value = "" ; focused = replyField }
     }
+    var focusAfterPerform = true
+    /// macOS 26.7: the bubble's Reply… action does nothing in the background; its menu item works.
+    var replyActionWorks = true
+    var menuOffersReply = true
+    var replyOpen = false
+    func menuItem(titled titles: [String], timeout: TimeInterval) throws -> El {
+        guard menuOffersReply, titles.map(ActionTitle.bare).contains("Reply") else { throw BanterError("internal", "Messages UI: menu item \(titles[0]) not found") }
+        return El("menu Reply…")
+    }
+    func replyViewIsOpen() -> Bool { replyOpen }
     var focused: El?
     func showMenu(_ el: El) throws { log.append("menu") }
     func menuItem(identifier: String, timeout: TimeInterval) throws -> El {
@@ -60,6 +72,7 @@ final class FakeUI: MessagesUI {
         log.append("press \(el.name)")
         if tapbacks.values.contains(where: { $0 === el }) { el.selected.toggle() }
         if el.name == "menu edit" { focused = replyField }
+        if el.name == "menu Reply…" { replyOpen = true; replyField.value = ""; focused = replyField }
     }
     func bodyField(timeout: TimeInterval) throws -> El {
         guard let c = openChat, let d = drafts[c] else { throw BanterError("internal", "no composer") }
@@ -71,10 +84,10 @@ final class FakeUI: MessagesUI {
     }
     func value(_ el: El) -> String { el.value }
     func setValue(_ el: El, _ s: String) throws { log.append("set \(el.name)=\(s)"); el.value = s }
-    func pressReturn(in el: El) throws { log.append("return \(el.name)") }
+    func pressReturn(in el: El) throws { log.append("return \(el.name)"); if el === replyField { el.value = "" } }
     func selectedConversationActions() throws -> [String] { convActions }
     func performOnSelectedConversation(action: String) throws { log.append("conv \(action.split(separator: "\n").first ?? "")") }
-    func cancelOverlays() {}
+    func cancelOverlays() { if replyOpen { log.append("cancel reply view") }; replyOpen = false }
     func transcriptShowsTyping() -> Bool? { typing }
     func selectedChatTitle() -> String? { openChat }
     func sleep(_ seconds: TimeInterval) {}
@@ -195,5 +208,77 @@ final class ActionTests: XCTestCase {
         XCTAssertEqual(a.typingStatus()?.active, true)
         ui.openChat = "someone else"
         XCTAssertEqual(a.typingStatus()?.active, false)
+    }
+
+    func testReplyFindsTheEllipsisTitledAction() throws {
+        // macOS 26.7 titles the bubble's action "Reply…"; ChatKit's string is "Reply".
+        let ui = FakeUI()
+        _ = ui.bubble("G7", actions: ["AXPress", "AXShowMenu", "Name:Heart\nTarget:0x0\nSelector:(null)",
+                                     "Name:Tapback Details…\nTarget:0x0\nSelector:(null)",
+                                     "Name:Reply…\nTarget:0x0\nSelector:(null)"])
+        let a = UIRichActions(ui: ui)
+        try a.reply(chat, guid: "G7", part: 0, text: "threaded answer")
+        XCTAssertTrue(ui.log.contains("perform Name:Reply…"))
+        XCTAssertTrue(ui.log.contains("set reply=threaded answer"))
+        XCTAssertTrue(ui.log.contains("return reply"))
+        XCTAssertEqual(UIRichActions<FakeUI>.match(["Name:Mark as Read…\nTarget:0x0"], ["Mark as Read"]), "Name:Mark as Read…\nTarget:0x0")
+        XCTAssertEqual(UIRichActions<FakeUI>.match(["Reply..."], ["Reply…"]), "Reply...")
+        XCTAssertNil(UIRichActions<FakeUI>.match(["Name:Replying\nTarget:0x0"], ["Reply"]))
+    }
+
+    func testReplyFallsBackToTheMenuAndNeverTypesIntoTheChat() throws {
+        // macOS 26.7.3: performing the bubble's Reply… does nothing in the background, and the
+        // focused field is the chat's own composer. The menu's Reply… opens the reply view.
+        let ui = FakeUI()
+        ui.replyActionWorks = false
+        ui.focused = FakeUI.El("chat composer")
+        _ = ui.bubble("G10", actions: ["AXShowMenu", "Name:Reply…\nTarget:0x0\nSelector:(null)"])
+        try ui.open(.chat(chat))
+        ui.drafts[chat.guid]?.value = "half-written thought"
+        let a = UIRichActions(ui: ui)
+        try a.reply(chat, guid: "G10", part: 0, text: "threaded answer")
+        XCTAssertEqual(ui.log.filter { $0.hasPrefix("perform") || $0.hasPrefix("menu") || $0.hasPrefix("press") },
+                       ["perform Name:Reply…", "menu", "press menu Reply…"])
+        XCTAssertTrue(ui.log.contains("set reply=threaded answer"))
+        XCTAssertTrue(ui.log.contains("return reply"))
+        XCTAssertFalse(ui.log.contains { $0.hasPrefix("set chat composer") || $0 == "return chat composer" })
+        XCTAssertTrue(ui.log.contains("cancel reply view"))
+        XCTAssertEqual(ui.drafts[chat.guid]?.value, "half-written thought")
+
+        // Neither route opens it: nothing is typed anywhere, and the error says so.
+        ui.menuOffersReply = false
+        ui.log = []
+        XCTAssertThrowsError(try a.reply(chat, guid: "G10", part: 0, text: "x")) { e in
+            XCTAssertEqual((e as? BanterError)?.message,
+                           "find the menu's Reply item: Messages UI: menu item Reply not found (the bubble offers: Reply…)")
+        }
+        XCTAssertFalse(ui.log.contains { $0.hasPrefix("set") || $0.hasPrefix("return") })
+    }
+
+    func testInternalErrorsNameTheFailedStep() {
+        let ui = FakeUI()
+        ui.menuOffersReply = false
+        _ = ui.bubble("G8", actions: ["AXPress", "Name:Heart\nTarget:0x0", "Name:Forward…\nTarget:0x0"])
+        let a = UIRichActions(ui: ui)
+        XCTAssertThrowsError(try a.reply(chat, guid: "G8", part: 0, text: "secret words")) { e in
+            let b = e as? BanterError
+            XCTAssertEqual(b?.kind, "internal")
+            XCTAssertEqual(b?.message, "find the menu's Reply item: Messages UI: menu item Reply not found (the bubble offers: Heart, Forward…)")
+            XCTAssertFalse(b?.message.contains("secret") ?? true)
+        }
+        XCTAssertThrowsError(try a.reply(chat, guid: "missing", part: 0, text: "x")) { e in
+            XCTAssertEqual((e as? BanterError)?.message, "find the selected bubble: no bubble")
+        }
+        XCTAssertThrowsError(try a.react(chat, guid: "G8", part: 0, kind: "love", emoji: nil, remove: true)) { e in
+            XCTAssertEqual((e as? BanterError)?.message,
+                           "find the React action: Messages UI: the bubble offers no React or Tapback… action (it offers: Heart, Forward…)")
+        }
+    }
+
+    func testAgentLogLineCarriesTheCause() {
+        let ok = JSON.object([("result", .object([("state", .string("performed"))]))])
+        XCTAssertEqual(AgentService.logLine(op: "reply", reply: ok), "reply: performed")
+        let err = JSON.object([("error", .object([("kind", .string("internal")), ("message", .string("find the reply field: Messages UI: the focused text field not found"))]))])
+        XCTAssertEqual(AgentService.logLine(op: "reply", reply: err), "reply: internal: find the reply field: Messages UI: the focused text field not found")
     }
 }

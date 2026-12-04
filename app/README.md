@@ -36,6 +36,7 @@ A different Mac (or a rebuilt `chat.db`) has a new `db_id`, and banter drops its
 
 - **Offline**: banter shows what's saved, retries on the protocol's backoff (1, 2, 4, 8, 16, 30 s), and queues sends. Each write carries a `client_id`, kept with the queued write, so a retry after a dropped connection never sends twice. `x` cancels one that hasn't gone.
 - **Locked**: actions that need the Mac's screen (tapbacks, replies, edits, unsends, mark-as-read) are held and marked as held, then sent when `banterd` says the capability is back. Plain messages still send.
+- **Needs Accessibility**: tapbacks, replies, edits, unsends, mark-as-read and typing drive Messages' window, so `banterd` needs Accessibility on the Mac (System Settings › Privacy & Security › Accessibility › banterd). Until it has it, banterd reports them `no_grant`, banter shows a SETUP banner, and those actions say so instead of being held: unlocking alone wouldn't send them. Reading, plain messages and photos work without it.
 - **Not built**: when `banterd` reports a capability as `not_built`, the action says so instead of pretending.
 
 ## Notifications and quick reply
@@ -93,3 +94,4 @@ Made up by the fake banterd, in Ponzu Light and Dark: [all of them](docs/screens
 |---|---|
 | ![Picking a message](docs/screenshots/actions-ponzu-dark.png) | ![Workstation locked](docs/screenshots/locked-ponzu-light.png) |
 | ![Can't reach workstation](docs/screenshots/offline-ponzu-dark.png) | ![Search](docs/screenshots/search-ponzu-light.png) |
+| ![Waiting on Accessibility](docs/screenshots/grant-ponzu-dark.png) | |

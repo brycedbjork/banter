@@ -1255,7 +1255,10 @@ QVariantMap Backend::messageActions(const QString &guid) const {
 
     auto note = [this](const QString &method) {
         const QString state = capability(method);
-        return state == "ok" ? QString() : state == "locked" || state == "offline" ? tr("held") : explainCapability(method);
+        return state == "ok" ? QString()
+            : state == "locked" || state == "offline" ? tr("held")
+            : state == "no_grant" ? tr("needs Accessibility")
+            : explainCapability(method);
     };
     result["guid"] = guid;
     result["part"] = part;
@@ -1272,14 +1275,14 @@ QVariantMap Backend::messageActions(const QString &guid) const {
     result["canEdit"] = canEdit && !refuses("edit");
     result["showEdit"] = fromMe && !text.isEmpty();
     result["editNote"] = !canEdit ? (editsLeft <= 0 ? tr("no edits left") : tr("15 minutes have passed"))
-        : refuses("edit") ? explainCapability("edit")
+        : refuses("edit") ? note("edit")
         : tr("%1 min left · %n edits left", "", editsLeft).arg((editLeft + 59) / 60);
     result["editWhyNot"] = !canEdit ? tr("Messages allows edits for 15 minutes, 5 times.") : explainCapability("edit");
     const bool canUnsend = fromMe && unsendLeft > 0;
     result["canUnsend"] = canUnsend && !refuses("unsend");
     result["showUnsend"] = fromMe;
     result["unsendNote"] = !canUnsend ? tr("2 minutes have passed")
-        : refuses("unsend") ? explainCapability("unsend")
+        : refuses("unsend") ? note("unsend")
         : tr("%1 left").arg(durationText(double(unsendLeft)));
     result["unsendWhyNot"] = !canUnsend ? tr("Messages allows unsending for 2 minutes.") : explainCapability("unsend");
     QStringList receipt;

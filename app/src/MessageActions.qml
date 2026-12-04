@@ -47,7 +47,6 @@ Item {
         color: theme.raised
         border.color: theme.line
         radius: Math.min(4, theme.radius)
-        opacity: menu.reactAvailable ? 1 : 0.55
 
         Row {
             id: tapRow
@@ -58,6 +57,7 @@ Item {
                 model: 6
                 delegate: Rectangle {
                     required property int index
+                    opacity: menu.reactAvailable ? 1 : 0.45
                     width: 36
                     height: 46
                     color: menu.actions.myReaction === menu.kinds[index] ? theme.selection : "transparent"

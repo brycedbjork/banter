@@ -85,6 +85,8 @@ int main(int argc, char *argv[]) {
         fake << "--typing" << "iMessage;-;maya.okafor@icloud.com";
     if (scenario == "locked")
         fake << "--caps" << R"({"react":"locked","reply":"locked","edit":"locked","unsend":"locked","chat.markRead":"locked"})";
+    if (scenario == "grant")
+        fake << "--caps" << R"({"send.text":"ok","send.file":"ok","react":"no_grant","reply":"no_grant","edit":"no_grant","unsend":"no_grant","chat.markRead":"no_grant","typing.set":"no_grant"})";
     if (scenario == "firstrun")
         fake << "--caps" << R"({"send.text":"no_grant","react":"not_built","reply":"not_built","edit":"not_built","unsend":"not_built","chat.markRead":"not_built","typing.set":"not_built"})";
     if (scenario == "narrow")
@@ -155,6 +157,9 @@ int main(int argc, char *argv[]) {
             typeText(window, "then I'm bringing the good speaker");
         }
     } else if (scenario == "actions") {
+        open(maya);
+        pick("leaving at 6:30 tonight, I'll pick you up");
+    } else if (scenario == "grant") {
         open(maya);
         pick("leaving at 6:30 tonight, I'll pick you up");
     } else if (scenario == "locked") {

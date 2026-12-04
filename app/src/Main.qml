@@ -14,7 +14,7 @@ ApplicationWindow {
     color: theme.bg
     font.family: theme.font
 
-    Material.theme: theme.dark ? Material.Dark : Material.Light
+    Material.theme: theme.light ? Material.Light : Material.Dark
     Material.accent: theme.accent
     Material.foreground: theme.fg
     Material.background: theme.bg
@@ -80,37 +80,37 @@ ApplicationWindow {
 
     // Keys that work anywhere. Plain-letter keys live with the views that own
     // them, so typing a message never triggers them.
-    Shortcut { sequence: "Ctrl+Q"; context: Qt.ApplicationShortcut; onActivated: win.requestQuit() }
-    Shortcut { sequence: "Ctrl+R"; context: Qt.ApplicationShortcut; onActivated: backend.retryNow() }
+    Shortcut { sequence: "Ctrl+Q"; onActivated: win.requestQuit() }
+    Shortcut { sequence: "Ctrl+R"; onActivated: backend.retryNow() }
     Shortcut {
-        sequence: "Ctrl+J"; context: Qt.WindowShortcut; enabled: !win.overlayOpen
+        sequence: "Ctrl+J"; enabled: !win.overlayOpen
         onActivated: win.openChat(backend.nextChat(1))
     }
     Shortcut {
-        sequence: "Ctrl+K"; context: Qt.WindowShortcut; enabled: !win.overlayOpen
+        sequence: "Ctrl+K"; enabled: !win.overlayOpen
         onActivated: win.openChat(backend.nextChat(-1))
     }
     Shortcut {
-        sequence: "Ctrl+U"; context: Qt.WindowShortcut; enabled: !win.overlayOpen
+        sequence: "Ctrl+U"; enabled: !win.overlayOpen
         onActivated: {
             const next = backend.nextUnread()
             if (next) win.openChat(next); else win.toast(qsTr("No unread chats"))
         }
     }
     Shortcut {
-        sequence: "Ctrl+P"; context: Qt.WindowShortcut; enabled: !win.overlayOpen && backend.currentChat !== ""
+        sequence: "Ctrl+P"; enabled: !win.overlayOpen && backend.currentChat !== ""
         onActivated: backend.togglePin(backend.currentChat)
     }
     Shortcut {
-        sequence: "Ctrl+F"; context: Qt.WindowShortcut; enabled: !win.overlayOpen && backend.currentChat !== ""
+        sequence: "Ctrl+F"; enabled: !win.overlayOpen && backend.currentChat !== ""
         onActivated: search.show(true)
     }
     Shortcut {
-        sequence: "Ctrl+N"; context: Qt.WindowShortcut; enabled: !win.overlayOpen
+        sequence: "Ctrl+N"; enabled: !win.overlayOpen
         onActivated: search.show(false)
     }
     Shortcut {
-        sequence: "Ctrl+O"; context: Qt.WindowShortcut; enabled: !win.overlayOpen && backend.currentChat !== ""
+        sequence: "Ctrl+O"; enabled: !win.overlayOpen && backend.currentChat !== ""
         onActivated: thread.attach()
     }
 
@@ -240,7 +240,7 @@ ApplicationWindow {
                         font.pixelSize: 14
                         font.bold: true
                         color: theme.fg
-                        text: qsTr("%n message(s) waiting to send", "", backend.queuedCount)
+                        text: qsTr("%n messages waiting to send", "", backend.queuedCount)
                     }
                     Label {
                         width: parent.width

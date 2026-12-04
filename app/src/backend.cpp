@@ -83,7 +83,7 @@ Backend::Backend(const Config &config, QObject *parent)
                                 this);
     m_threadModel = new RowsModel({"key", "type", "guid", "part", "fromMe", "text", "sender", "time", "sms",
                                    "attachments", "reactions", "held", "edited", "editedWas", "replyQuote",
-                                   "threadReplies", "receipt", "clientId", "state", "error", "rowid", "gapBefore"},
+                                   "threadReplies", "receipt", "clientId", "sendState", "error", "rowid", "gapBefore"},
                                   this);
 
     m_rebuild.setSingleShot(true);
@@ -775,7 +775,7 @@ QList<QVariantMap> Backend::threadRows() const {
                                                                 : item.params.value("text").toString()},
                             {"replyQuote", replyQuote},
                             {"sms", chat.value("service").toString() == "SMS"},
-                            {"state", item.state},
+                            {"sendState", item.state},
                             {"error", item.state == "failed" ? item.error
                                       : item.state == "held" ? explainCapability(item.method) : QString()}};
     }
@@ -790,7 +790,7 @@ void Backend::rebuildThread() {
         {"sender", QString()}, {"time", QString()}, {"sms", false}, {"attachments", QVariantList()},
         {"reactions", QString()}, {"held", QString()}, {"edited", false}, {"editedWas", QString()},
         {"replyQuote", QString()}, {"threadReplies", 0}, {"receipt", QString()}, {"clientId", QString()},
-        {"state", QString()}, {"error", QString()}, {"rowid", 0}, {"gapBefore", false}};
+        {"sendState", QString()}, {"error", QString()}, {"rowid", 0}, {"gapBefore", false}};
     QList<QVariantMap> rows = threadRows();
     for (QVariantMap &row : rows)
         for (auto it = defaults.begin(); it != defaults.end(); ++it)
@@ -1606,7 +1606,17 @@ void Backend::finishSetup() {
     emit setupChanged();
 }
 
+bool Backend::askToConnect() const {
+    return !setupDone() && m_store->meta("connect_approved") != "1" && m_connection->state() == Connection::Stopped;
+}
+
 void Backend::checkAgain() {
+    if (askToConnect()) {
+        m_store->setMeta("connect_approved", "1");
+        m_connection->start();
+        emit setupChanged();
+        return;
+    }
     if (!m_connection->isOpen())
         m_connection->retryNow();
     else
@@ -1624,7 +1634,11 @@ QVariantList Backend::checks() const {
         return QVariantMap{{"title", title}, {"state", state}, {"value", value}, {"detail", detail}};
     };
 
-    if (m_everOpened)
+    if (askToConnect())
+        list << item(tr("Connect to %1 over SSH").arg(m_config.host), "waiting", {},
+                     tr("banter runs “banterd serve” on %1 and reads Messages from there. Nothing connects until you press ↵.")
+                         .arg(m_config.host));
+    else if (m_everOpened)
         list << item(tr("Reach %1 over SSH").arg(m_config.host), "done", tr("%1 ms").arg(m_connection->helloMilliseconds()));
     else if (failing && !missing)
         list << item(tr("Reach %1 over SSH").arg(m_config.host), "failed", {}, error);

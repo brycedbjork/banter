@@ -240,8 +240,8 @@ Rectangle {
             spacing: 8
 
             Rectangle {
-                width: 7
-                height: 7
+                implicitWidth: 7
+                implicitHeight: 7
                 radius: 3.5
                 color: backend.connectionState === "live" ? theme.green
                      : backend.connectionState === "connecting" ? theme.accent : theme.red

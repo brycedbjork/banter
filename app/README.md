@@ -4,13 +4,16 @@
 
 `banter` reads and answers your iMessages on Omarchy through a Mac you own. It starts `ssh -T -o BatchMode=yes <host> banterd serve` and speaks [protocol v1](../docs/protocol.md) over that pipe, keeps a local copy so it opens instantly and reads offline, and follows the Omarchy theme, language and window rounding live.
 
-C++ and Qt Quick, built with `qmake6` into one binary, installed as an Arch package so it's in the app launcher.
+C++ and Qt Quick, built with CMake into one binary, the way Omarchy's own apps are.
 
 ## Install
 
 ```sh
-bin/install      # builds, then makepkg -fsi: binary, .desktop entry, icon
+bin/build
+cmake --install build --prefix ~/.local   # the binary, .desktop entry and icon, for this user
 ```
+
+That puts banter in the app launcher (`Super + Space`). It isn't packaged yet; once it is, remove the local copy with `xargs rm < build/install_manifest.txt` so its `.desktop` entry doesn't shadow the package's.
 
 The Mac needs `banterd` (see [`../banterd`](../banterd)) and SSH access with a key (`BatchMode=yes` never prompts). banter connects to `workstation` unless `~/.config/banter/config.json` says otherwise:
 
@@ -18,7 +21,7 @@ The Mac needs `banterd` (see [`../banterd`](../banterd)) and SSH access with a k
 { "host": "my-mac", "remote_command": ["/opt/homebrew/bin/banterd", "serve"], "cache_mb": 1024 }
 ```
 
-`banter --host my-mac` overrides the host for one run. The first run checks what the Mac still needs (SSH, banterd, Full Disk Access, Messages automation) and says how to fix each.
+`banter --host my-mac` overrides the host for one run. The first run connects only once you press ↵, then checks what the Mac still needs (SSH, banterd, Full Disk Access, Messages automation) and says how to fix each.
 
 ## Where it keeps things
 
@@ -72,9 +75,10 @@ o.window({ class = "^banter$", title = "^banter · quick reply$" }, { float = tr
 ## Develop
 
 ```sh
-bin/build        # build/banter
-bin/test         # Qt Test, offscreen, against tests/fake/fake-banterd
+bin/build        # cmake into build/: build/banter, the tests, the harness
+bin/test         # builds, then ctest offscreen: Qt Test against tests/fake/fake-banterd, and the real window
 bin/harness      # screenshots of every state in Ponzu Light and Dark, to screenshots/
+omarchy agent look app -- ./build/banter   # the window as it opens, offscreen
 BANTER_COMMAND='["python3","tests/fake/fake-banterd","--state","/tmp/fake.json"]' \
   BANTER_DATA_DIR=/tmp/banter-data BANTER_CACHE_DIR=/tmp/banter-cache build/banter
 ```

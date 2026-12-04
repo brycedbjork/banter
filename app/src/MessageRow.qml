@@ -22,7 +22,7 @@ Item {
     required property int threadReplies
     required property string receipt
     required property string clientId
-    required property string state
+    required property string sendState
     required property string error
     required property bool gapBefore
 
@@ -35,7 +35,7 @@ Item {
     readonly property real maxWidth: Math.max(160, width * 0.68)
     readonly property color bubbleColor: !fromMe ? theme.recv : sms ? theme.green : theme.accent
     readonly property color bubbleText: !fromMe ? theme.fg : sms ? theme.onGreen : theme.onAccent
-    readonly property bool dashed: type === "pending" && (state === "queued" || state === "held")
+    readonly property bool dashed: type === "pending" && (sendState === "queued" || sendState === "held")
 
     width: ListView.view ? ListView.view.width : 400
     height: content.implicitHeight + topPad
@@ -164,10 +164,10 @@ Item {
                 id: bubble
                 width: Math.min(body.implicitWidth, row.maxWidth - 24) + 24
                 height: body.height + 18
-                color: row.type === "pending" && row.state !== "sending" ? "transparent" : row.bubbleColor
-                opacity: row.type === "pending" && row.state === "sending" ? 0.7 : 1
-                border.color: row.state === "failed" ? theme.red : "transparent"
-                border.width: row.state === "failed" ? 1 : 0
+                color: row.type === "pending" && row.sendState !== "sending" ? "transparent" : row.bubbleColor
+                opacity: row.type === "pending" && row.sendState === "sending" ? 0.7 : 1
+                border.color: row.sendState === "failed" ? theme.red : "transparent"
+                border.width: row.sendState === "failed" ? 1 : 0
 
                 Text {
                     id: body
@@ -177,7 +177,7 @@ Item {
                     text: row.text
                     wrapMode: Text.Wrap
                     textFormat: Text.PlainText
-                    color: row.type === "pending" && row.state !== "sending" ? theme.fg : row.bubbleText
+                    color: row.type === "pending" && row.sendState !== "sending" ? theme.fg : row.bubbleText
                     font.family: theme.font
                     font.pixelSize: 14
                     lineHeight: 1.1
@@ -285,11 +285,11 @@ Item {
             width: Math.min(implicitWidth, row.maxWidth)
             horizontalAlignment: Text.AlignRight
             wrapMode: Text.Wrap
-            text: row.state === "sending" ? qsTr("Sending…")
-                : row.state === "failed" ? qsTr("Not sent · %1 · ↵ retry · x cancel").arg(row.error)
-                : row.state === "held" ? qsTr("Held · %1 · x cancel").arg(row.error)
+            text: row.sendState === "sending" ? qsTr("Sending…")
+                : row.sendState === "failed" ? qsTr("Not sent · %1 · ↵ retry · x cancel").arg(row.error)
+                : row.sendState === "held" ? qsTr("Held · %1 · x cancel").arg(row.error)
                 : qsTr("Not sent yet · sends when %1 is back · x cancel").arg(backend.host)
-            color: row.state === "failed" ? theme.red : row.state === "sending" ? theme.muted : theme.accent
+            color: row.sendState === "failed" ? theme.red : row.sendState === "sending" ? theme.muted : theme.accent
             font.family: theme.font
             font.pixelSize: 11
         }

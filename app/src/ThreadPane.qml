@@ -219,7 +219,7 @@ Rectangle {
             visible: backend.connectionState === "live" && backend.locked
             label: qsTr("LOCKED")
             labelColor: theme.accent
-            background: Qt.rgba(theme.selection.r, theme.selection.g, theme.selection.b, theme.dark ? 0.9 : 0.6)
+            background: Qt.rgba(theme.selection.r, theme.selection.g, theme.selection.b, theme.light ? 0.6 : 0.9)
             title: qsTr("%1's screen is locked. Messages still arrive and plain messages still send.").arg(backend.host)
             detail: qsTr("Tapbacks, replies, edits, unsends and mark-as-read are held here until it's unlocked.")
             side: backend.heldCount > 0 ? qsTr("%n held", "", backend.heldCount) : ""

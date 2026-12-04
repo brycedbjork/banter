@@ -39,6 +39,7 @@ class Backend : public QObject {
     Q_PROPERTY(int heldCount READ heldCount NOTIFY outboxChanged)
     Q_PROPERTY(int unreadTotal READ unreadTotal NOTIFY chatsUpdated)
     Q_PROPERTY(bool setupDone READ setupDone NOTIFY setupChanged)
+    Q_PROPERTY(bool askToConnect READ askToConnect NOTIFY setupChanged)
     Q_PROPERTY(QVariantList checks READ checks NOTIFY setupChanged)
     Q_PROPERTY(bool hasMore READ hasMore NOTIFY threadChanged)
     Q_PROPERTY(int savedMessages READ savedMessages NOTIFY chatsUpdated)
@@ -76,6 +77,9 @@ public:
     int heldCount() const;
     int unreadTotal() const;
     bool setupDone() const;
+    // On a first run banter connects only once the person says so: nothing
+    // reaches the Mac before the first-run window's Connect.
+    bool askToConnect() const;
     QVariantList checks() const;
     bool hasMore() const;
     int savedMessages() const;

@@ -1,20 +1,15 @@
-#!/bin/sh
-# Builds the offscreen harness and saves screenshots of every scenario, in
-# Ponzu Light and Ponzu Dark, to screenshots/. The content is made up by
-# tests/fake/fake-banterd.
-set -eu
+#!/bin/bash
+# Builds the app and saves screenshots of every scenario, in Ponzu Light and
+# Ponzu Dark, to screenshots/. The content is made up by tests/fake/fake-banterd.
+set -euo pipefail
 
-ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
-mkdir -p "$ROOT/build/harness"
-cd "$ROOT/build/harness"
-qmake6 "$ROOT/tests/harness/harness.pro" >/dev/null
-make -j"$(nproc)" >/dev/null
-
-OUT="${OUT:-$ROOT/screenshots}"
-SCENARIOS="${SCENARIOS:-main narrow actions locked offline firstrun search keys quickreply}"
-THEMES="${THEMES:-ponzu-light ponzu-dark}"
-for theme in $THEMES; do
-  for scenario in $SCENARIOS; do
-    ./banter_harness --scenario "$scenario" --theme "$theme" --out "$OUT"
+root="$(cd "$(dirname "$0")/.." && pwd)"
+"$root/bin/build" >/dev/null
+out="${OUT:-$root/screenshots}"
+scenarios="${SCENARIOS:-main narrow actions locked offline firstrun search keys quickreply}"
+themes="${THEMES:-ponzu-light ponzu-dark}"
+for theme in $themes; do
+  for scenario in $scenarios; do
+    QT_QPA_PLATFORM=offscreen "$root/build/banter_harness" --scenario "$scenario" --theme "$theme" --out "$out"
   done
 done

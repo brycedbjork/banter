@@ -7,7 +7,7 @@ import QtQuick.Layouts
 // unsend windows is left.
 Item {
     id: menu
-    property Item message
+    property MessageRow message
     property var actions: ({})
     property Item anchorItem
     property bool above: false
@@ -63,7 +63,7 @@ Item {
                         }
                         Text {
                             anchors.horizontalCenter: parent.horizontalCenter
-                            text: (index + 1).toString()
+                            text: String(index + 1)
                             color: theme.muted
                             font.family: theme.font
                             font.pixelSize: 10

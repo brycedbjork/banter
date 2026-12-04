@@ -13,6 +13,7 @@
         <file alias="SearchPalette.qml">SearchPalette.qml</file>
         <file alias="StatusBanner.qml">StatusBanner.qml</file>
         <file alias="ThreadPane.qml">ThreadPane.qml</file>
+        <file alias="banter.svg">../share/banter.svg</file>
         <file alias="i18n/en.json">i18n/en.json</file>
     </qresource>
 </RCC>

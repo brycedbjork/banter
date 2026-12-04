@@ -20,7 +20,11 @@ Rectangle {
         id: keys
         focus: firstRun.visible
         Keys.onPressed: (event) => {
-            if (event.key === Qt.Key_Space || (firstRun.allDone && (event.key === Qt.Key_Return || event.key === Qt.Key_Enter)))
+            if (backend.askToConnect && (event.key === Qt.Key_Return || event.key === Qt.Key_Enter))
+                backend.checkAgain()
+            else if (backend.askToConnect && event.key === Qt.Key_Space)
+                return
+            else if (event.key === Qt.Key_Space || (firstRun.allDone && (event.key === Qt.Key_Return || event.key === Qt.Key_Enter)))
                 firstRun.finished()
             else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter)
                 backend.checkAgain()
@@ -48,7 +52,9 @@ Rectangle {
             Layout.topMargin: 10
             Layout.bottomMargin: 20
             wrapMode: Text.Wrap
-            text: qsTr("iMessage through your Mac. Checking what %1 needs to give banter.").arg(backend.host)
+            text: backend.askToConnect
+                  ? qsTr("iMessage through your Mac. banter connects to %1 over SSH once you say so.").arg(backend.host)
+                  : qsTr("iMessage through your Mac. Checking what %1 needs to give banter.").arg(backend.host)
             color: theme.fg2
             font.family: theme.font
             font.pixelSize: 13
@@ -76,7 +82,7 @@ Rectangle {
                         readonly property bool failed: modelData.state === "failed"
                         Layout.fillWidth: true
                         implicitHeight: checkRow.implicitHeight + 28
-                        color: waiting ? Qt.rgba(theme.selection.r, theme.selection.g, theme.selection.b, theme.dark ? 0.9 : 0.6)
+                        color: waiting ? Qt.rgba(theme.selection.r, theme.selection.g, theme.selection.b, theme.light ? 0.6 : 0.9)
                              : failed ? Qt.rgba(theme.red.r, theme.red.g, theme.red.b, 0.12) : "transparent"
                         Rectangle {
                             visible: check.index > 0
@@ -143,18 +149,20 @@ Rectangle {
                 Text {
                     id: buttonText
                     anchors.centerIn: parent
-                    text: firstRun.allDone ? qsTr("↵ Open messages") : qsTr("↵ Check again")
+                    text: backend.askToConnect ? qsTr("↵ Connect to %1").arg(backend.host)
+                        : firstRun.allDone ? qsTr("↵ Open messages") : qsTr("↵ Check again")
                     color: theme.onAccent
                     font.family: theme.font
                     font.pixelSize: 12
                     font.bold: true
                 }
-                TapHandler { onTapped: firstRun.allDone ? firstRun.finished() : backend.checkAgain() }
+                TapHandler { onTapped: firstRun.allDone && !backend.askToConnect ? firstRun.finished() : backend.checkAgain() }
             }
             Text {
                 Layout.fillWidth: true
                 wrapMode: Text.Wrap
-                text: firstRun.allDone ? qsTr("space open messages") : qsTr("space open messages now · you can read while this finishes")
+                text: backend.askToConnect ? qsTr("ctrl q quits without connecting")
+                    : firstRun.allDone ? qsTr("space open messages") : qsTr("space open messages now · you can read while this finishes")
                 color: theme.muted
                 font.family: theme.font
                 font.pixelSize: 12

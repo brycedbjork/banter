@@ -6,7 +6,10 @@
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
 #include <QQuickStyle>
+#include <QKeySequence>
+#include <QQuickWindow>
 #include <QTextStream>
+#include <QTimer>
 #include <QUrl>
 
 #include "appcontroller.h"
@@ -21,9 +24,10 @@ int main(int argc, char *argv[]) {
     app.setApplicationVersion(BANTER_VERSION);
 
     // Matches the window to banter.desktop, so the compositor (Wayland app_id)
-    // and the launcher pick up the installed icon.
+    // and the launcher pick up the installed icon. The compiled-in copy covers
+    // a run from build/, and needs qt6-svg's icon engine.
     app.setDesktopFileName("banter");
-    app.setWindowIcon(QIcon::fromTheme("banter"));
+    app.setWindowIcon(QIcon::fromTheme("banter", QIcon(":/banter.svg")));
 
     QCommandLineParser parser;
     parser.setApplicationDescription("iMessage on Omarchy, through a Mac you own.");
@@ -43,13 +47,18 @@ int main(int argc, char *argv[]) {
     }
     const bool quickReply = command == "quick-reply";
 
+    // `omarchy agent look app` runs banter offscreen to draw it: never hand
+    // that to a running banter, or claim its D-Bus name.
+    const QString lookShot = qEnvironmentVariable("OMARCHY_LOOK_SCREENSHOT");
+
     // One banter per session: a second launch hands its request to the first.
-    if (AppController::callRunning(quickReply ? "QuickReply" : "Activate", parser.value(chatOption)))
+    if (lookShot.isEmpty() && AppController::callRunning(quickReply ? "QuickReply" : "Activate", parser.value(chatOption)))
         return 0;
 
     const bool background = parser.isSet(backgroundOption) || quickReply;
     AppController controller(background);
-    controller.registerService();
+    if (lookShot.isEmpty())
+        controller.registerService();
 
     QQuickStyle::setStyle("Material");
 
@@ -75,9 +84,40 @@ int main(int argc, char *argv[]) {
     if (engine.rootObjects().isEmpty())
         return 1;
 
-    backend.start();
+    // A first run waits for the first-run window's Connect.
+    if (!backend.askToConnect())
+        backend.start();
     if (quickReply)
         emit controller.quickReplyRequested(parser.value(chatOption));
+
+    // `omarchy agent look app` runs the app offscreen with these set, to see
+    // the window without a display: size it to OMARCHY_LOOK_SIZE when given,
+    // press the keys in OMARCHY_LOOK_KEYS through the window's Shortcuts,
+    // save it once it has settled, and quit.
+    if (!lookShot.isEmpty()) {
+        const QStringList size = qEnvironmentVariable("OMARCHY_LOOK_SIZE").split('x');
+        if (auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().constFirst()); window && size.size() == 2)
+            window->resize(size[0].toInt(), size[1].toInt());
+        const QStringList keys = qEnvironmentVariable("OMARCHY_LOOK_KEYS").split(' ', Qt::SkipEmptyParts);
+        for (int i = 0; i < keys.size(); ++i) {
+            QTimer::singleShot(800 + i * 300, &app, [&engine, key = QKeySequence(keys[i])] {
+                for (QObject *shortcut : engine.rootObjects().constFirst()->findChildren<QObject *>()) {
+                    if (qstrcmp(shortcut->metaObject()->className(), "QQuickShortcut") == 0
+                        && shortcut->property("enabled").toBool()
+                        && QKeySequence(shortcut->property("sequence").toString()) == key) {
+                        QMetaObject::invokeMethod(shortcut, "activated");
+                        break;
+                    }
+                }
+            });
+        }
+        const int delay = qEnvironmentVariableIsSet("OMARCHY_LOOK_DELAY_MS") ? qEnvironmentVariableIntValue("OMARCHY_LOOK_DELAY_MS") : 1500;
+        QTimer::singleShot(800 + keys.size() * 300 + delay, &app, [&engine, lookShot] {
+            if (auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().constFirst()))
+                window->grabWindow().save(lookShot);
+            QCoreApplication::quit();
+        });
+    }
 
     return app.exec();
 }

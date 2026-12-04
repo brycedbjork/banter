@@ -16,16 +16,17 @@ Each line is one JSON-RPC 2.0 object, UTF-8, ending in `\n`. No line may contain
 
 `error.code` is a JSON-RPC code; `error.data.kind` is the machine-readable reason:
 
-| kind | meaning |
-|---|---|
-| `bad_request` | params missing or malformed (code -32602) |
-| `not_found` | no such chat, message, attachment or contact |
-| `no_db_access` | chat.db can't be opened: sshd lacks Full Disk Access |
-| `agent_down` | `banterd agent` isn't running or its socket doesn't answer |
-| `unavailable` | the capability is off right now; `error.data.reason` is one of the capability states below |
-| `refused` | Messages' own rules forbid it (edit past 15 minutes or 5 edits, unsend past 2 minutes) |
-| `unconfirmed` | the action was performed but no matching row appeared before the deadline |
-| `internal` | a bug; `error.message` says what |
+| kind | code | meaning |
+|---|---|---|
+| `bad_request` | -32602 | params missing or malformed (an unreadable line is -32700, an unknown method -32601, both with this kind) |
+| `not_found` | -32001 | no such chat, message, attachment or contact |
+| `no_db_access` | -32002 | chat.db can't be opened: sshd lacks Full Disk Access |
+| `agent_down` | -32003 | `banterd agent` isn't running or its socket doesn't answer |
+| `unavailable` | -32004 | the capability is off right now; `error.data.reason` is one of the capability states below |
+| `refused` | -32005 | Messages' own rules forbid it (edit past 15 minutes or 5 edits, unsend past 2 minutes, editing or unsending someone else's message, edit or unsend outside iMessage); `error.data.reason` says which |
+| `unconfirmed` | -32006 | the action was performed but no matching row appeared before the deadline |
+| `cursor_expired` | -32007 | `subscribe`'s cursor can't be replayed (another database, unreadable, or older than 30 days) |
+| `internal` | -32603 | a bug; `error.message` says what |
 
 ## Identifiers
 
@@ -77,6 +78,8 @@ Times are ISO 8601 UTC strings (`2026-12-04T22:16:03.120Z`). chat.db stores nano
   "group_event": null | { "type": "renamed" | "added" | "removed" | "left" | "photo_changed", "text": "Jonah named the conversation “Tahoe crew”" }
 }
 // reaction kinds: love, like, dislike, laugh, emphasize, question, emoji (with "emoji"), sticker
+// mentions: [{ "handle": "…", "offset": 0, "length": 4 }], links: [{ "url": "https://…", "offset": 10, "length": 21 }]
+//   offsets and lengths count UTF-16 code units in the part's text, as Messages stores them
 
 // Attachment
 { "guid": "…", "name": "IMG_4417.HEIC", "mime": "image/heic", "uti": "public.heic",
@@ -84,7 +87,7 @@ Times are ISO 8601 UTC strings (`2026-12-04T22:16:03.120Z`). chat.db stores nano
   "is_sticker": false, "is_voice": false, "available": true }   // available false: not downloaded to the Mac yet
 ```
 
-Reaction rows (`associated_message_type` 2000–2007 and 3000–3007) are never sent as messages: `banterd` folds them into their target's `reactions`, and removes a reaction when its 300x row arrives.
+Reaction rows (`associated_message_type` 2000–2007 and 3000–3007) are never sent as messages: `banterd` folds them into their target's `reactions`, and removes a reaction when its 300x row arrives. Rows Messages keeps for its own bookkeeping (`item_type` 4, 5 and 6: location shares, FaceTime and similar notices) are not sent either.
 
 ## Session
 
@@ -94,7 +97,9 @@ Reaction rows (`associated_message_type` 2000–2007 and 3000–3007) are never 
 A server whose protocol differs answers `bad_request` with `data.supported: [1]`.
 
 `Capabilities` maps each write method to `ok`, `locked`, `no_grant`, `messages_down`, `agent_down`, `unknown` or `not_built`:
-`{ "send.text": "ok", "send.file": "ok", "react": "not_built", "reply": "not_built", "edit": "not_built", "unsend": "not_built", "chat.markRead": "not_built", "typing.set": "not_built" }`
+`{ "send.text": "ok", "send.file": "ok", "react": "ok", "reply": "ok", "edit": "ok", "unsend": "ok", "chat.markRead": "ok", "typing.set": "ok" }`
+
+Sends go through Messages' AppleScript; the other methods drive Messages' window through Accessibility. So the rich methods are `locked` while the screen is locked or another user has the console, `no_grant` without the Accessibility grant, and `messages_down` while Messages isn't running. Sends need the Automation grant (`no_grant` without it) and report `unknown` while the screen is locked: banterd tries them, and confirms against chat.db as usual.
 
 ### `subscribe`
 `{ "cursor": "…" | null }` → `{ "cursor": "…", "replayed": 37 }`
@@ -120,7 +125,7 @@ The app calls again with the next offset until `done`. `jpeg` converts HEIC and 
 ### `contact.photo`
 `{ "contact_id": "…" | null, "chat": "…" | null, "size": "thumb" | "full", "known_hash": "…" | null }` → `{ "status": "ok", "hash": "…", "mime": "image/jpeg", "data": "<base64>" }` or `{ "status": "unchanged" }` or `{ "status": "none" }`
 
-With `chat`, returns the group photo. The app draws initials on `none`.
+With `chat`, returns the group photo. The app draws initials on `none`. `hash` names the photo, not the bytes: it is the same for `thumb` and `full` and equals `photo_hash` on participants and senders, so the app can tell from a `contacts.changed` event which photos to fetch again. `thumb` is a JPEG at most 256 px on its long side.
 
 ## Writes
 
@@ -131,7 +136,7 @@ Every write carries a `client_id` (a UUID the app makes) so a retry after a drop
 | method | params | waits for | deadline |
 |---|---|---|---|
 | `send.text` | `{ chat, text, client_id }` | a from-me row in that chat with that text | 15 s |
-| `send.file` | `{ chat, name, size, sha256, client_id }`, then `send.file.chunk { client_id, offset, data }` until done | a from-me row with an attachment of that name and size, transfer finished | 60 s |
+| `send.file` | `{ chat, name, size, sha256, client_id }`, then `send.file.chunk { client_id, offset, data }` until done (below) | a from-me row with an attachment of that name and size, transfer finished | 60 s |
 | `react` | `{ chat, guid, part, kind, emoji?, remove?, client_id }` | a from-me row with `associated_message_guid` `p:<part>/<guid>` | 10 s |
 | `reply` | `{ chat, guid, part, text, client_id }` | a from-me row with `thread_originator_guid` = guid | 15 s |
 | `edit` | `{ guid, part, text, client_id }` | a newer `date_edited` for that message | 10 s |
@@ -139,7 +144,11 @@ Every write carries a `client_id` (a UUID the app makes) so a retry after a drop
 | `chat.markRead` | `{ chat, client_id }` | the chat's incoming rows read | 10 s |
 | `typing.set` | `{ chat, on }` | nothing; answers `best_effort` | — |
 
-Outgoing files are staged in `~/Library/Application Support/banterd/outbox` and deleted once confirmed, or after a day.
+`chat.markRead` answers `{ "state": "confirmed", "chat": Chat }`, and `typing.set` answers `{ "state": "best_effort" }`. Rich actions never touch a draft already in the Mac's compose field: if Messages' composer for that chat holds text, `typing.set` does nothing and the others leave the draft as they found it.
+
+**Sending a file.** `send.file` answers `{ "state": "receiving", "offset": N }`: N is how many bytes `banterd` already holds for that `client_id` (0 for a new upload, more after a reconnect), and the app sends `send.file.chunk` from there, at most 256 KiB of base64 each. Every chunk but the last answers `{ "state": "receiving", "offset": <next> }`. A chunk at the wrong offset answers `bad_request` with `data.expected_offset`. The last chunk is answered like any write, `{ "state": "confirmed", "message": Message }`, once the sha256 matches and the row appears; a sha256 mismatch answers `bad_request` and discards the upload.
+
+Outgoing files are staged in `~/Pictures/.banterd-outbox` (Messages is sandboxed and can't send a file from Application Support; it reads Pictures) and deleted once confirmed, or after a day. A transfer Messages marks failed answers `unconfirmed` at once, with `data.reason: "send_failed"`.
 
 ## Events
 
@@ -149,7 +158,7 @@ Outgoing files are staged in `~/Library/Application Support/banterd/outbox` and 
 | `message.changed` | `{ chat, guid, what: "receipt" \| "edit" \| "unsend" \| "reactions" \| "attachment", message, cursor }` |
 | `chat.changed` | `{ chat: Chat, cursor }` |
 | `contacts.changed` | `{ contacts: [{ contact_id, name, handles, photo_hash }] }` |
-| `typing` | `{ chat, active }`, expiring after 60 s |
+| `typing` | `{ chat, active }`, expiring after 60 s. Messages only shows typing in the conversation open on the Mac, so this comes only for the chat `banterd agent` last opened, and only while `typing.set` is `ok` |
 | `capabilities.changed` | `{ capabilities: Capabilities }` |
 
 ## MCP

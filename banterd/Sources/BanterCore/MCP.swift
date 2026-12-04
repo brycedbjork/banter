@@ -1,0 +1,259 @@
+import Foundation
+
+/// `banterd mcp`: MCP over stdio on the same core, for agents through Executor. Read tools are
+/// passive (nothing is marked read). send_message is the only write; Executor asks first.
+/// Rich actions stay out until they are built and tested for the app.
+public final class MCPServer {
+    let paths: BanterPaths
+    let contacts: ContactBook
+    let store: MessageStore?
+    let openError: BanterError?
+    let writes: Writes
+    let agent: AgentClient
+    let out: LineWriter
+
+    public init(paths: BanterPaths, out: LineWriter = LineWriter(), agent: AgentClient? = nil) {
+        self.paths = paths
+        self.out = out
+        let contacts = ContactBook(root: paths.addressBookRoot)
+        self.contacts = contacts
+        self.agent = agent ?? AgentClient(path: paths.agentSocket)
+        var s: MessageStore?
+        var err: BanterError?
+        do { s = try MessageStore(paths: paths, contacts: contacts) } catch let e as BanterError { err = e } catch { err = BanterError("no_db_access", "\(error)") }
+        store = s
+        openError = err
+        writes = Writes(paths: paths, agent: self.agent, clientIDs: ClientIDStore(path: paths.clientIDs)) { try MessageStore(paths: paths, contacts: contacts) }
+    }
+
+    public func run() -> Never {
+        while let line = readLine(strippingNewline: true) {
+            if let reply = handle(line) { out.send(reply) }
+        }
+        exit(0)
+    }
+
+    static func schema(_ props: [(String, JSON)], required: [String] = []) -> JSON {
+        .object([("type", .string("object")), ("properties", .object(props)), ("required", .array(required.map(JSON.string)))])
+    }
+    static func prop(_ type: String, _ desc: String) -> JSON { .object([("type", .string(type)), ("description", .string(desc))]) }
+
+    static let tools: [JSON] = [
+        .object([("name", .string("list_chats")),
+                 ("description", .string("List iMessage/SMS conversations on the Mac, newest activity first, with names, unread counts and the last message.")),
+                 ("annotations", .object([("readOnlyHint", .bool(true))])),
+                 ("inputSchema", schema([("limit", prop("integer", "How many (default 20, max 200)")),
+                                         ("query", prop("string", "Only chats whose name or participants match"))]))]),
+        .object([("name", .string("read_chat")),
+                 ("description", .string("Read messages from one conversation, oldest first within the page. Identify it by chat id, or by a phone number, email or contact name. Reading never marks anything read.")),
+                 ("annotations", .object([("readOnlyHint", .bool(true))])),
+                 ("inputSchema", schema([("chat", prop("string", "Chat id from list_chats")),
+                                         ("with", prop("string", "Phone number, email or contact name, instead of chat")),
+                                         ("limit", prop("integer", "How many messages (default 30, max 200)")),
+                                         ("before_rowid", prop("integer", "Page back: only messages older than this rowid"))]))]),
+        .object([("name", .string("search_messages")),
+                 ("description", .string("Search message text (case- and accent-insensitive), newest first.")),
+                 ("annotations", .object([("readOnlyHint", .bool(true))])),
+                 ("inputSchema", schema([("query", prop("string", "Words to find")),
+                                         ("chat", prop("string", "Only in this chat id")),
+                                         ("limit", prop("integer", "Default 20, max 200"))], required: ["query"]))]),
+        .object([("name", .string("get_attachment")),
+                 ("description", .string("Fetch an attachment by guid. Images come back as an image (thumb by default); other files as their path and details on the Mac.")),
+                 ("annotations", .object([("readOnlyHint", .bool(true))])),
+                 ("inputSchema", schema([("guid", prop("string", "Attachment guid from read_chat")),
+                                         ("variant", prop("string", "thumb (default), jpeg or original"))], required: ["guid"]))]),
+        .object([("name", .string("find_contact")),
+                 ("description", .string("Find people in Contacts by name, phone or email, with their handles and recent chats.")),
+                 ("annotations", .object([("readOnlyHint", .bool(true))])),
+                 ("inputSchema", schema([("query", prop("string", "Name, phone number or email")),
+                                         ("limit", prop("integer", "Default 10"))], required: ["query"]))]),
+        .object([("name", .string("check_access")),
+                 ("description", .string("Report whether banterd can read Messages and Contacts and whether sending works right now.")),
+                 ("annotations", .object([("readOnlyHint", .bool(true))])),
+                 ("inputSchema", schema([]))]),
+        .object([("name", .string("send_message")),
+                 ("description", .string("Send a text, or a file by its path on the Mac, to an existing conversation through Messages. Waits until the message appears in the Messages database.")),
+                 ("annotations", .object([("readOnlyHint", .bool(false)), ("destructiveHint", .bool(false))])),
+                 ("inputSchema", schema([("to", prop("string", "Chat id, phone number, email or contact name")),
+                                         ("text", prop("string", "Text to send")),
+                                         ("file_path", prop("string", "Absolute path of a file on the Mac to send")),
+                                         ("client_id", prop("string", "Optional idempotency key: a retry with the same key never sends twice"))], required: ["to"]))]),
+    ]
+
+    public func handle(_ line: String) -> JSON? {
+        guard let req = try? JSON.parse(line) else {
+            return .object([("jsonrpc", .string("2.0")), ("id", .null), ("error", .object([("code", .int(-32700)), ("message", .string("parse error"))]))])
+        }
+        let id = req["id"]
+        let method = req["method"]?.string ?? ""
+        func ok(_ r: JSON) -> JSON? { id.map { .object([("jsonrpc", .string("2.0")), ("id", $0), ("result", r)]) } }
+        func err(_ code: Int64, _ m: String) -> JSON? { id.map { .object([("jsonrpc", .string("2.0")), ("id", $0), ("error", .object([("code", .int(code)), ("message", .string(m))]))]) } }
+        switch method {
+        case "initialize":
+            let pv = req["params"]?["protocolVersion"]?.string ?? "2025-06-18"
+            return ok(.object([("protocolVersion", .string(pv)),
+                               ("capabilities", .object([("tools", .object([("listChanged", .bool(false))]))])),
+                               ("serverInfo", .object([("name", .string("banterd")), ("version", .string(BanterVersion.version))])),
+                               ("instructions", .string("Messages on this Mac. Read tools are passive. send_message needs approval."))]))
+        case "notifications/initialized", "notifications/cancelled": return nil
+        case "ping": return ok(.object([]))
+        case "tools/list": return ok(.object([("tools", .array(Self.tools))]))
+        case "tools/call":
+            let name = req["params"]?["name"]?.string ?? ""
+            let args = req["params"]?["arguments"] ?? .object([])
+            do {
+                return ok(try call(name, args))
+            } catch let e as BanterError {
+                return ok(.object([("content", .array([.object([("type", .string("text")), ("text", .string("\(e.kind): \(e.message)"))])])), ("isError", .bool(true))]))
+            } catch {
+                return ok(.object([("content", .array([.object([("type", .string("text")), ("text", .string("internal: \(error)"))])])), ("isError", .bool(true))]))
+            }
+        default:
+            return err(-32601, "unknown method \(method)")
+        }
+    }
+
+    func text(_ j: JSON) -> JSON {
+        .object([("content", .array([.object([("type", .string("text")), ("text", .string(j.serialized()))])]))])
+    }
+
+    func db() throws -> MessageStore {
+        if let s = store { return s }
+        throw openError ?? BanterError("no_db_access", "chat.db isn't open")
+    }
+
+    /// A compact message for agents: who, when, text, attachments, reactions.
+    func brief(_ m: JSON) -> JSON {
+        var o: [(String, JSON)] = [("rowid", m["rowid"] ?? .null), ("guid", m["guid"] ?? .null), ("sent", m["sent"] ?? .null)]
+        o.append(("from", m["from_me"]?.bool == true ? .string("me") : (m["sender"]?["name"] ?? m["sender"]?["handle"] ?? .null)))
+        let parts = m["parts"]?.array ?? []
+        let text = parts.compactMap { $0["text"]?.string }.joined(separator: "\n")
+        if !text.isEmpty { o.append(("text", .string(text))) }
+        let atts = parts.compactMap { $0["attachment"] }.map { a in
+            JSON.object([("guid", a["guid"] ?? .null), ("name", a["name"] ?? .null), ("mime", a["mime"] ?? .null), ("available", a["available"] ?? .null)])
+        }
+        if !atts.isEmpty { o.append(("attachments", .array(atts))) }
+        if let ge = m["group_event"], !ge.isNull { o.append(("event", ge["text"] ?? .null)) }
+        if m["kind"]?.string == "unsent_notice" { o.append(("unsent", .bool(true))) }
+        if let e = m["edits"]?.array, !e.isEmpty { o.append(("edited", .bool(true))) }
+        if let r = m["reply_to"], !r.isNull { o.append(("reply_to", r["guid"] ?? .null)) }
+        let reactions = (m["reactions"]?.array ?? []).map { r -> JSON in
+            let who = r["from_me"]?.bool == true ? "me" : (r["sender"]?["name"]?.string ?? "?")
+            return .string("\(who): \(r["emoji"]?.string ?? r["kind"]?.string ?? "")")
+        }
+        if !reactions.isEmpty { o.append(("reactions", .array(reactions))) }
+        if m["from_me"]?.bool == true {
+            if let r = m["read"], !r.isNull { o.append(("read", r)) } else if let d = m["delivered"], !d.isNull { o.append(("delivered", d)) }
+        }
+        return .object(o)
+    }
+
+    /// A chat id, or a handle / contact name resolved to its most recent 1:1 chat.
+    func resolveChat(_ s: MessageStore, _ who: String) throws -> String {
+        if try s.chatExists(who) { return who }
+        var handles: [String] = [who]
+        if !who.contains("@"), ContactBook.digits(who).count < 7 {
+            handles = contacts.search(who, limit: 5).flatMap { $0.handles }
+        } else if let c = contacts.contact(forHandle: who) {
+            handles = [who] + c.handles
+        }
+        for h in handles {
+            var candidates = [h]
+            let d = ContactBook.digits(h)
+            if !h.contains("@"), d.count == 10 { candidates.append("+1" + d) }
+            if !h.contains("@"), d.count >= 10 { candidates.append("+" + d) }
+            for c in candidates { if let g = try s.chatRowIDs(handle: c).first { return g } }
+        }
+        throw BanterError.notFound("no conversation with \(who)")
+    }
+
+    func call(_ name: String, _ a: JSON) throws -> JSON {
+        switch name {
+        case "list_chats":
+            let limit = Int(min(max(a["limit"]?.int ?? 20, 1), 200))
+            let q = a["query"]?.string.map(fold)
+            var out: [JSON] = []
+            var before: Date?
+            while out.count < limit {
+                let (chats, more) = try db().chats(limit: q == nil ? limit : 100, before: before)
+                for c in chats {
+                    if let q {
+                        let hay = fold((c["name"]?.string ?? "") + " " + (c["participants"]?.array ?? []).map { ($0["name"]?.string ?? "") + " " + ($0["handle"]?.string ?? "") }.joined(separator: " "))
+                        if !hay.contains(q) { continue }
+                    }
+                    out.append(.object([("chat", c["chat"] ?? .null), ("name", c["name"] ?? .null), ("service", c["service"] ?? .null),
+                                        ("is_group", c["is_group"] ?? .null), ("unread", c["unread"] ?? .null),
+                                        ("last_message", c["last_message"].map(brief) ?? .null)]))
+                    if out.count >= limit { break }
+                }
+                guard more, q != nil, let last = chats.last?["last_message"]?["sent"]?.string, let d = AppleTime.parseISO(last) else { break }
+                before = d
+            }
+            return text(.object([("chats", .array(out))]))
+        case "read_chat":
+            let s = try db()
+            guard let who = a["chat"]?.string ?? a["with"]?.string else { throw BanterError.bad("give chat or with") }
+            let chat = try resolveChat(s, who)
+            let (msgs, more) = try s.messagesPage(chat: chat, beforeRowID: a["before_rowid"]?.int, limit: Int(min(max(a["limit"]?.int ?? 30, 1), 200)))
+            let c = try s.chat(guid: chat)
+            return text(.object([("chat", .string(chat)), ("name", c?["name"] ?? .null), ("messages", .array(msgs.map(brief))), ("more", .bool(more))]))
+        case "search_messages":
+            guard let q = a["query"]?.string else { throw BanterError.bad("query is required") }
+            let msgs = try db().search(query: q, chat: a["chat"]?.string, limit: Int(min(max(a["limit"]?.int ?? 20, 1), 200)))
+            return text(.object([("messages", .array(msgs.map { m in brief(m).setting("chat", m["chat"] ?? .null) }))]))
+        case "get_attachment":
+            guard let guid = a["guid"]?.string else { throw BanterError.bad("guid is required") }
+            let variant = a["variant"]?.string ?? "thumb"
+            let s = try db()
+            let f: ServedFile
+            do {
+                f = try s.attachmentFile(guid: guid, variant: variant)
+            } catch let e as BanterError where e.kind == "bad_request" && variant != "original" {
+                f = try s.attachmentFile(guid: guid, variant: "original")
+            }
+            let info = JSON.object([("guid", .string(guid)), ("path", .string(f.path)), ("mime", .string(f.mime)), ("size", .int(f.size)), ("sha256", .string(f.sha256))])
+            if f.mime.hasPrefix("image/"), f.size <= 4 << 20, let d = FileManager.default.contents(atPath: f.path) {
+                return .object([("content", .array([
+                    .object([("type", .string("image")), ("data", .string(d.base64EncodedString())), ("mimeType", .string(f.mime))]),
+                    .object([("type", .string("text")), ("text", .string(info.serialized()))]),
+                ]))])
+            }
+            return text(info)
+        case "find_contact":
+            guard let q = a["query"]?.string else { throw BanterError.bad("query is required") }
+            let s = try db()
+            let found = contacts.search(q, limit: Int(min(max(a["limit"]?.int ?? 10, 1), 50)))
+            return text(.object([("contacts", .array(found.map { c in
+                let chats = c.handles.flatMap { h -> [String] in
+                    let d = ContactBook.digits(h)
+                    var cands = [h]
+                    if !h.contains("@"), d.count == 10 { cands.append("+1" + d) }
+                    if !h.contains("@"), d.count >= 10 { cands.append("+" + d) }
+                    return cands.flatMap { (try? s.chatRowIDs(handle: $0)) ?? [] }
+                }
+                return .object([("contact_id", .string(c.id)), ("name", .string(c.name)), ("handles", .array(c.handles.map(JSON.string))),
+                                ("chats", .array(Array(Set(chats)).sorted().map(JSON.string)))])
+            }))]))
+        case "check_access":
+            return text(Doctor(paths: paths).report())
+        case "send_message":
+            guard let to = a["to"]?.string else { throw BanterError.bad("to is required") }
+            let s = try db()
+            let chat = try resolveChat(s, to)
+            let cid = a["client_id"]?.string ?? UUID().uuidString
+            var results: [JSON] = []
+            if let path = a["file_path"]?.string, !path.isEmpty {
+                results.append(try writes.sendLocalFile(chat: chat, path: path, clientID: cid + "-file"))
+            }
+            if let t = a["text"]?.string, !t.isEmpty {
+                results.append(try writes.sendText(chat: chat, text: t, clientID: cid))
+            }
+            guard !results.isEmpty else { throw BanterError.bad("give text or file_path") }
+            return text(.object([("chat", .string(chat)), ("sent", .array(results.map { r in
+                .object([("state", r["state"] ?? .null), ("message", r["message"].map(brief) ?? .null)])
+            }))]))
+        default:
+            throw BanterError.bad("unknown tool \(name)")
+        }
+    }
+}

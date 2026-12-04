@@ -1,0 +1,386 @@
+#if os(macOS)
+import AppKit
+import ApplicationServices
+import CoreGraphics
+import Foundation
+
+public let messagesBundleID = "com.apple.MobileSMS"
+
+/// Reads the GUI session's state. Nothing here prompts: AEDeterminePermissionToAutomateTarget
+/// is called with askUserIfNeeded = false and AXIsProcessTrusted never asks.
+public enum MacSession {
+    public static func current() -> SessionState {
+        var onConsole = false
+        var locked = false
+        if let d = CGSessionCopyCurrentDictionary() as? [String: Any] {
+            onConsole = (d[kCGSessionOnConsoleKey as String] as? Bool) ?? false
+            locked = (d["CGSSessionScreenIsLocked"] as? Bool) ?? false
+        }
+        let running = !NSRunningApplication.runningApplications(withBundleIdentifier: messagesBundleID).isEmpty
+        return SessionState(onConsole: onConsole, screenLocked: locked, messagesRunning: running,
+                            accessibilityTrusted: AXIsProcessTrusted(), automation: automation(running: running))
+    }
+
+    /// The only code that prompts, run by `banterd grants` through the agent: shows macOS's
+    /// Accessibility prompt (it opens System Settings) and the "control Messages" prompt, which
+    /// waits for an answer. Messages must be running for the second.
+    public static func requestGrants() {
+        let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+        _ = AXIsProcessTrustedWithOptions([key: true] as CFDictionary)
+        let target = NSAppleEventDescriptor(bundleIdentifier: messagesBundleID)
+        if let desc = target.aeDesc {
+            let wildcard: AEEventClass = 0x2A2A_2A2A
+            _ = AEDeterminePermissionToAutomateTarget(desc, wildcard, wildcard, true)
+        }
+    }
+
+    static func automation(running: Bool) -> SessionState.Automation {
+        guard running else { return .messagesNotRunning }
+        let target = NSAppleEventDescriptor(bundleIdentifier: messagesBundleID)
+        guard let desc = target.aeDesc else { return .unknown }
+        let wildcard: AEEventClass = 0x2A2A_2A2A // '****'
+        let status = AEDeterminePermissionToAutomateTarget(desc, wildcard, wildcard, false)
+        switch status {
+        case 0: return .granted
+        case -1743: return .denied            // errAEEventNotPermitted
+        case -1744: return .notDetermined     // errAEEventWouldRequireUserConsent
+        case -600: return .messagesNotRunning // procNotFound
+        default: return .unknown
+        }
+    }
+}
+
+/// Sends through Messages' own AppleScript dictionary, calling handlers with real parameters
+/// (an Apple event), so no text is ever spliced into script source.
+public final class AppleScriptSender: MessageSender {
+    static let source = """
+    on sendTextToChat(chatId, msg)
+        tell application id "com.apple.MobileSMS"
+            send msg to chat id chatId
+        end tell
+    end sendTextToChat
+
+    on sendFileToChat(chatId, p)
+        set f to POSIX file p
+        tell application id "com.apple.MobileSMS"
+            send f to chat id chatId
+        end tell
+    end sendFileToChat
+
+    on sendTextToHandle(h, svc, msg)
+        tell application id "com.apple.MobileSMS"
+            if svc is "SMS" then
+                set acct to first account whose service type is SMS
+            else
+                set acct to first account whose service type is iMessage
+            end if
+            send msg to participant h of acct
+        end tell
+    end sendTextToHandle
+
+    on sendFileToHandle(h, svc, p)
+        set f to POSIX file p
+        tell application id "com.apple.MobileSMS"
+            if svc is "SMS" then
+                set acct to first account whose service type is SMS
+            else
+                set acct to first account whose service type is iMessage
+            end if
+            send f to participant h of acct
+        end tell
+    end sendFileToHandle
+    """
+
+    private var script: NSAppleScript?
+
+    public init() {}
+
+    func compiled() throws -> NSAppleScript {
+        if let s = script { return s }
+        guard let s = NSAppleScript(source: Self.source) else { throw BanterError("internal", "AppleScript didn't load") }
+        var err: NSDictionary?
+        guard s.compileAndReturnError(&err) else {
+            throw BanterError("internal", "AppleScript didn't compile: \(err ?? [:])")
+        }
+        script = s
+        return s
+    }
+
+    /// Returns the AppleScript error number, or nil on success.
+    func call(_ handler: String, _ args: [String]) throws -> Int? {
+        let s = try compiled()
+        let params = NSAppleEventDescriptor.list()
+        for (i, a) in args.enumerated() { params.insert(NSAppleEventDescriptor(string: a), at: i + 1) }
+        let target = NSAppleEventDescriptor(processIdentifier: ProcessInfo.processInfo.processIdentifier)
+        let event = NSAppleEventDescriptor(eventClass: 0x6173_6372 /* 'ascr' */, eventID: 0x7073_6272 /* 'psbr' */,
+                                           targetDescriptor: target, returnID: -1 /* kAutoGenerateReturnID */,
+                                           transactionID: 0 /* kAnyTransactionID */)
+        event.setDescriptor(NSAppleEventDescriptor(string: handler.lowercased()), forKeyword: 0x736E_616D /* 'snam' */)
+        event.setParam(params, forKeyword: 0x2D2D_2D2D /* keyDirectObject '----' */)
+        var err: NSDictionary?
+        _ = s.executeAppleEvent(event, error: &err)
+        guard let err else { return nil }
+        return (err[NSAppleScript.errorNumber] as? Int) ?? -1
+    }
+
+    func mapError(_ code: Int, _ what: String) -> BanterError {
+        switch code {
+        case -1743, -1744: return BanterError("unavailable", "banterd agent isn't allowed to control Messages", reason: "no_grant")
+        case -600, -609, -903: return BanterError("unavailable", "Messages isn't running", reason: "messages_down")
+        default: return BanterError("internal", "Messages refused to \(what) (AppleScript error \(code))")
+        }
+    }
+
+    func send(_ chat: ChatTarget, chatHandler: String, handleHandler: String, payload: String, what: String) throws {
+        var last = -1728
+        for id in chat.appleScriptIDs {
+            guard let code = try call(chatHandler, [id, payload]) else { return }
+            last = code
+            // -1728/-1719: no such chat id; try the next spelling. Anything else is final.
+            guard code == -1728 || code == -1719 || code == -1700 else { throw mapError(code, what) }
+        }
+        if !chat.isGroup, let h = chat.handles.first {
+            guard let code = try call(handleHandler, [h, chat.service, payload]) else { return }
+            last = code
+        }
+        throw mapError(last, what)
+    }
+
+    public func sendText(_ chat: ChatTarget, text: String) throws {
+        try send(chat, chatHandler: "sendTextToChat", handleHandler: "sendTextToHandle", payload: text, what: "send text")
+    }
+
+    public func sendFile(_ chat: ChatTarget, path: String) throws {
+        try send(chat, chatHandler: "sendFileToChat", handleHandler: "sendFileToHandle", payload: path, what: "send a file")
+    }
+}
+
+/// Messages' accessibility tree, as Beeper's platform-imessage (MIT) reads it on Tahoe.
+public final class AXMessagesUI: MessagesUI {
+    public typealias Element = AXUIElement
+    let typingStrings: [String]
+    let typingWithNamePrefix: String?
+    let replyTranscriptLabel: String?
+
+    public init(strings: [String: String] = [:]) {
+        typingStrings = [strings["contact.typing.message"]].compactMap { $0 }
+        typingWithNamePrefix = strings["contact.typing.message.with.name"].map { $0.components(separatedBy: "%@").first ?? "" }
+        replyTranscriptLabel = strings["group.reply.collection"]
+    }
+
+    var pid: pid_t? { NSRunningApplication.runningApplications(withBundleIdentifier: messagesBundleID).first?.processIdentifier }
+
+    func app() throws -> AXUIElement {
+        guard let pid else { throw BanterError("unavailable", "Messages isn't running", reason: "messages_down") }
+        return AXUIElementCreateApplication(pid)
+    }
+
+    func attr<T>(_ el: AXUIElement, _ name: String) -> T? {
+        var v: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(el, name as CFString, &v) == .success, let v else { return nil }
+        return v as? T
+    }
+
+    func children(_ el: AXUIElement) -> [AXUIElement] { attr(el, kAXChildrenAttribute) ?? [] }
+    func identifier(_ el: AXUIElement) -> String? { attr(el, "AXIdentifier") }
+    func role(_ el: AXUIElement) -> String? { attr(el, kAXRoleAttribute) }
+    func desc(_ el: AXUIElement) -> String? { attr(el, kAXDescriptionAttribute) }
+
+    func mainWindow() throws -> AXUIElement {
+        let a = try app()
+        if let w: AXUIElement = attr(a, kAXMainWindowAttribute) { return w }
+        if let ws: [AXUIElement] = attr(a, kAXWindowsAttribute), let w = ws.first { return w }
+        throw BanterError("internal", "Messages has no window")
+    }
+
+    /// Breadth-first search, bounded so a huge transcript can't stall the agent.
+    func find(_ root: AXUIElement, limit: Int = 4000, _ match: (AXUIElement) -> Bool) -> AXUIElement? {
+        var queue = [root]
+        var seen = 0
+        while !queue.isEmpty, seen < limit {
+            let el = queue.removeFirst()
+            seen += 1
+            if match(el) { return el }
+            queue.append(contentsOf: children(el))
+        }
+        return nil
+    }
+
+    func poll<T>(_ timeout: TimeInterval, _ what: String, _ body: () -> T?) throws -> T {
+        let deadline = Date().addingTimeInterval(timeout)
+        repeat {
+            if let v = body() { return v }
+            Thread.sleep(forTimeInterval: 0.1)
+        } while Date() < deadline
+        throw BanterError("internal", "Messages UI: \(what) not found")
+    }
+
+    public func open(_ link: MessagesLink) throws {
+        guard let url = URL(string: link.url) else { throw BanterError.bad("bad link") }
+        let config = NSWorkspace.OpenConfiguration()
+        config.activates = false
+        let sem = DispatchSemaphore(value: 0)
+        var failure: Error?
+        NSWorkspace.shared.open(url, configuration: config) { _, err in failure = err; sem.signal() }
+        guard sem.wait(timeout: .now() + 5) == .success else { throw BanterError("internal", "Messages didn't open the link") }
+        if let failure { throw BanterError("internal", "Messages didn't open the link: \(failure)") }
+        Thread.sleep(forTimeInterval: 0.25)
+    }
+
+    func transcript(reply: Bool) -> AXUIElement? {
+        guard let w = try? mainWindow() else { return nil }
+        return find(w) { el in
+            guard identifier(el) == "TranscriptCollectionView" else { return false }
+            let isReply = replyTranscriptLabel != nil && desc(el) == replyTranscriptLabel
+            return isReply == reply
+        }
+    }
+
+    public func selectedMessageCell(timeout: TimeInterval) throws -> AXUIElement {
+        try poll(timeout, "the selected message") {
+            guard let t = transcript(reply: false) else { return nil }
+            for cell in children(t) {
+                if let first = children(cell).first, (attr(first, kAXSelectedAttribute) as Bool?) == true { return first }
+            }
+            return nil
+        }
+    }
+
+    public func actionNames(_ el: AXUIElement) -> [String] {
+        var names: CFArray?
+        guard AXUIElementCopyActionNames(el, &names) == .success, let n = names as? [String] else { return [] }
+        return n
+    }
+
+    public func perform(_ el: AXUIElement, action: String) throws {
+        let r = AXUIElementPerformAction(el, action as CFString)
+        guard r == .success else { throw BanterError("internal", "Messages UI: action failed (\(r.rawValue))") }
+    }
+
+    public func showMenu(_ el: AXUIElement) throws { try perform(el, action: kAXShowMenuAction) }
+
+    public func menuItem(identifier id: String, timeout: TimeInterval) throws -> AXUIElement {
+        try poll(timeout, "menu item \(id)") {
+            guard let a = try? app() else { return nil }
+            return find(a) { identifier($0) == id && (role($0) == kAXMenuItemRole || role($0) == kAXButtonRole) }
+        }
+    }
+
+    public func tapbackButton(id: String, timeout: TimeInterval) throws -> AXUIElement {
+        try poll(timeout, "tapback \(id)") {
+            guard let a = try? app(), let picker = find(a, { identifier($0) == "TapbackPickerCollectionView" }) else { return nil }
+            return children(picker).first { identifier($0) == id }
+        }
+    }
+
+    public func isSelected(_ el: AXUIElement) -> Bool { (attr(el, kAXSelectedAttribute) as Bool?) ?? false }
+
+    public func press(_ el: AXUIElement) throws { try perform(el, action: kAXPressAction) }
+
+    public func bodyField(timeout: TimeInterval) throws -> AXUIElement {
+        try poll(timeout, "the message field") {
+            guard let w = try? mainWindow() else { return nil }
+            return find(w) { identifier($0) == "messageBodyField" }
+        }
+    }
+
+    public func focusedTextField(timeout: TimeInterval) throws -> AXUIElement {
+        try poll(timeout, "the focused text field") {
+            guard let a = try? app(), let el: AXUIElement = attr(a, kAXFocusedUIElementAttribute) else { return nil }
+            let r = role(el)
+            return (r == kAXTextAreaRole || r == kAXTextFieldRole) ? el : nil
+        }
+    }
+
+    public func value(_ el: AXUIElement) -> String {
+        var v: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(el, kAXValueAttribute as CFString, &v) == .success, let v else { return "" }
+        if let s = v as? String { return s }
+        if let a = v as? NSAttributedString { return a.string }
+        return ""
+    }
+
+    public func setValue(_ el: AXUIElement, _ s: String) throws {
+        let r = AXUIElementSetAttributeValue(el, kAXValueAttribute as CFString, s as CFString)
+        guard r == .success else { throw BanterError("internal", "Messages UI: couldn't set the field (\(r.rawValue))") }
+    }
+
+    public func pressReturn(in el: AXUIElement) throws {
+        _ = AXUIElementSetAttributeValue(el, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+        guard let pid else { throw BanterError("unavailable", "Messages isn't running", reason: "messages_down") }
+        let down = CGEvent(keyboardEventSource: nil, virtualKey: 36, keyDown: true)
+        let up = CGEvent(keyboardEventSource: nil, virtualKey: 36, keyDown: false)
+        down?.postToPid(pid)
+        up?.postToPid(pid)
+    }
+
+    func selectedConversation() throws -> AXUIElement {
+        try poll(1.5, "the selected conversation") {
+            guard let w = try? mainWindow(), let list = find(w, { identifier($0) == "ConversationList" }) else { return nil }
+            let selected: [AXUIElement]? = attr(list, kAXSelectedChildrenAttribute)
+            return selected?.first ?? children(list).first { isSelected($0) }
+        }
+    }
+
+    public func selectedConversationActions() throws -> [String] { actionNames(try selectedConversation()) }
+
+    public func performOnSelectedConversation(action: String) throws {
+        try perform(try selectedConversation(), action: action)
+    }
+
+    public func cancelOverlays() {
+        if let t = transcript(reply: true) { _ = AXUIElementPerformAction(t, kAXCancelAction as CFString) }
+    }
+
+    public func transcriptShowsTyping() -> Bool? {
+        guard let t = transcript(reply: false) else { return nil }
+        let cells = children(t).suffix(10)
+        return cells.contains { cell in
+            guard children(cell).isEmpty, let d = desc(cell) else { return false }
+            if typingStrings.contains(d) { return true }
+            if let p = typingWithNamePrefix, !p.isEmpty, d.hasPrefix(p) { return true }
+            return false
+        }
+    }
+
+    public func selectedChatTitle() -> String? {
+        guard let w = try? mainWindow() else { return nil }
+        return attr(w, kAXTitleAttribute)
+    }
+
+    public func sleep(_ seconds: TimeInterval) { Thread.sleep(forTimeInterval: seconds) }
+}
+
+/// Messages' own action titles, from ChatKit's string tables in the user's language, so actions
+/// are found by name on non-English Macs too. Falls back to English.
+public enum MacStrings {
+    static func table(_ path: String, _ table: String) -> (String) -> String? {
+        guard let b = Bundle(path: path) else { return { _ in nil } }
+        return { key in
+            let v = b.localizedString(forKey: key, value: "\u{0}", table: table)
+            return v == "\u{0}" || v == key ? nil : v
+        }
+    }
+
+    public static func load() -> (MessagesStrings, [String: String]) {
+        let chat = table("/System/iOSSupport/System/Library/PrivateFrameworks/ChatKit.framework", "ChatKit")
+        let ax = table("/System/iOSSupport/System/Library/AccessibilityBundles/ChatKitFramework.axbundle", "Accessibility")
+        var s = MessagesStrings()
+        if let v = ax("acknowledgments.action.title") { s.react = [v] + (chat("TAPBACK_DETAILS_ELLIPSIS").map { [$0] } ?? []) }
+        if let v = ax("balloon.message.reply") { s.reply = v }
+        if let v = chat("UNDO_SEND_ACTION") { s.undoSend = v }
+        if let v = chat("MARK_AS_READ") { s.markAsRead = v }
+        if let v = chat("MARK_AS_UNREAD") { s.markAsUnread = v }
+        if let v = chat("ACCESSIBILITY_ADD_EMOJI_TAPBACK") { s.addEmojiTapback = v }
+        let direct = ["love": "acknowledgment.type.heart", "like": "acknowledgment.type.thumbs.up",
+                      "dislike": "acknowledgment.type.thumbs.down", "laugh": "acknowledgment.type.ha",
+                      "emphasize": "acknowledgment.type.exclamation", "question": "acknowledgment.type.question.mark"]
+        for (k, key) in direct { if let v = ax(key) { s.directTapback[k] = v } }
+        var raw: [String: String] = [:]
+        for key in ["contact.typing.message", "contact.typing.message.with.name", "group.reply.collection"] {
+            if let v = ax(key) { raw[key] = v }
+        }
+        return (s, raw)
+    }
+}
+#endif

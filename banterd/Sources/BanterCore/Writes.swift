@@ -1,0 +1,370 @@
+import Foundation
+
+/// The write side shared by `serve` and `mcp`: dedupe by client_id, check what Messages would
+/// refuse, forward to agent, then wait for the matching row in chat.db (serve verifies, agent
+/// only performs).
+public final class Writes {
+    let paths: BanterPaths
+    let agent: AgentClient
+    let clientIDs: ClientIDStore
+    let openStore: () throws -> MessageStore
+    /// Scales every deadline (tests shrink it).
+    public var deadlineScale: Double = 1
+    var now: () -> Date = Date.init
+
+    public init(paths: BanterPaths, agent: AgentClient, clientIDs: ClientIDStore, openStore: @escaping () throws -> MessageStore) {
+        self.paths = paths
+        self.agent = agent
+        self.clientIDs = clientIDs
+        self.openStore = openStore
+    }
+
+    public static let deadlines: [String: TimeInterval] = [
+        "send.text": 15, "send.file": 60, "react": 10, "reply": 15, "edit": 10, "unsend": 10, "chat.markRead": 10,
+    ]
+
+    // MARK: dedupe
+
+    /// Runs `body` once per client_id. A repeat gets the first answer (result or error).
+    public func once(_ clientID: String, method: String, _ body: () throws -> JSON) throws -> JSON {
+        guard !clientID.isEmpty, clientID.count <= 128 else { throw BanterError.bad("client_id is required") }
+        let key = method + ":" + clientID
+        switch try clientIDs.claim(key) {
+        case .done(let r):
+            return try unwrap(r)
+        case .pending:
+            if let r = try clientIDs.wait(key, timeout: (Self.deadlines[method] ?? 15) * deadlineScale + 10) { return try unwrap(r) }
+            throw BanterError("unconfirmed", "an earlier request with this client_id is still running")
+        case .fresh:
+            do {
+                let r = try body()
+                try clientIDs.finish(key, result: .object([("result", r)]))
+                return r
+            } catch let e as BanterError {
+                // Nothing reached Messages for these: let a retry try again.
+                if ["bad_request", "not_found", "agent_down", "unavailable", "refused", "no_db_access", "cursor_expired"].contains(e.kind) {
+                    try? clientIDs.finish(key, result: nil)
+                } else {
+                    try? clientIDs.finish(key, result: .object([("error", e.json)]))
+                }
+                throw e
+            } catch {
+                try? clientIDs.finish(key, result: nil)
+                throw error
+            }
+        }
+    }
+
+    func unwrap(_ stored: JSON) throws -> JSON {
+        if let r = stored["result"] { return r }
+        if let e = stored["error"] {
+            throw BanterError(e["data"]?["kind"]?.string ?? "internal", e["message"]?.string ?? "earlier attempt failed",
+                              reason: e["data"]?["reason"]?.string)
+        }
+        return stored
+    }
+
+    // MARK: helpers
+
+    func target(_ store: MessageStore, chat: String) throws -> (ChatTarget, Int64) {
+        guard let row = try store.chatRow(guid: chat) else { throw BanterError.notFound("no chat \(chat)") }
+        let handles = try store.participants(chatRowID: row.rowid)
+        let t = ChatTarget(guid: row.guid, identifier: row.identifier ?? "", isGroup: row.style == 43,
+                           service: row.service ?? "iMessage", handles: handles)
+        return (t, row.rowid)
+    }
+
+    func wait<T>(_ method: String, _ check: (MessageStore) throws -> T?) throws -> T {
+        let store = try openStore()
+        let deadline = now().addingTimeInterval((Self.deadlines[method] ?? 15) * deadlineScale)
+        repeat {
+            if let v = try check(store) { return v }
+            Thread.sleep(forTimeInterval: 0.15)
+        } while now() < deadline
+        throw BanterError("unconfirmed", "\(method) was performed but no matching row appeared in chat.db before the deadline")
+    }
+
+    func confirmed(_ message: JSON) -> JSON { .object([("state", .string("confirmed")), ("message", message)]) }
+
+    static func normalize(_ s: String) -> String {
+        s.replacingOccurrences(of: "\u{FFFC}", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    func bodyText(of r: Row) -> String {
+        if let t = r.string("text"), !t.isEmpty { return t }
+        if let b = r.data("attributedBody"), let body = AttributedBody.decode(b) { return body.plainText }
+        return ""
+    }
+
+    // MARK: sends
+
+    public func sendText(chat: String, text: String, clientID: String) throws -> JSON {
+        guard !text.isEmpty else { throw BanterError.bad("text is empty") }
+        return try once(clientID, method: "send.text") {
+            let store = try openStore()
+            let (t, chatRowID) = try target(store, chat: chat)
+            let since = try store.maxRowID()
+            _ = try agent.call("send.text", .object([("chat", t.json), ("text", .string(text))]))
+            let want = Self.normalize(text)
+            return try wait("send.text") { s in
+                for r in try s.db.query("""
+                    SELECT m.ROWID AS rowid, m.guid, m.text, \(s.mcol("attributedBody")) AS attributedBody FROM message m
+                    JOIN chat_message_join j ON j.message_id = m.ROWID
+                    WHERE j.chat_id = ? AND m.ROWID > ? AND m.is_from_me = 1 ORDER BY m.ROWID
+                    """, [.int(chatRowID), .int(since)]) where Self.normalize(bodyText(of: r)) == want {
+                    if let g = r.string("guid"), let m = try s.message(guid: g) { return confirmed(m) }
+                }
+                return nil
+            }
+        }
+    }
+
+    /// Stages an upload in the outbox; chunks follow. Returns how much is already there, so a
+    /// reconnect resumes instead of starting over.
+    public func beginFile(chat: String, name: String, size: Int64, sha256: String, clientID: String) throws -> JSON {
+        guard !clientID.isEmpty, clientID.count <= 128, !clientID.contains("/"), !clientID.hasPrefix(".") else { throw BanterError.bad("bad client_id") }
+        let safe = (name as NSString).lastPathComponent.replacingOccurrences(of: "\u{0}", with: "")
+        guard !safe.isEmpty, safe != ".", safe != "..", size >= 0, size <= 2 << 30, sha256.count == 64 else {
+            throw BanterError.bad("bad name, size or sha256")
+        }
+        let store = try openStore()
+        guard try store.chatExists(chat) else { throw BanterError.notFound("no chat \(chat)") }
+        try BanterPaths.ensureDirectory(paths.outbox, mode: 0o700)
+        let dir = paths.outbox + "/" + clientID
+        try BanterPaths.ensureDirectory(dir, mode: 0o700)
+        let meta = JSON.object([("chat", .string(chat)), ("name", .string(safe)), ("size", .int(size)), ("sha256", .string(sha256.lowercased()))])
+        let metaPath = dir + "/.meta.json"
+        if let existing = FileManager.default.contents(atPath: metaPath), let j = try? JSON.parse(existing), j != meta {
+            throw BanterError.bad("client_id already used for a different file")
+        }
+        try Data(meta.serialized().utf8).write(to: URL(fileURLWithPath: metaPath))
+        let file = dir + "/" + safe
+        if !FileManager.default.fileExists(atPath: file) { _ = FileManager.default.createFile(atPath: file, contents: nil, attributes: [.posixPermissions: 0o600]) }
+        let have = ((try? FileManager.default.attributesOfItem(atPath: file))?[.size] as? NSNumber)?.int64Value ?? 0
+        return .object([("state", .string("receiving")), ("offset", .int(have))])
+    }
+
+    public func fileChunk(clientID: String, offset: Int64, data: Data) throws -> JSON {
+        guard !clientID.contains("/"), !clientID.hasPrefix(".") else { throw BanterError.bad("bad client_id") }
+        let dir = paths.outbox + "/" + clientID
+        guard let metaData = FileManager.default.contents(atPath: dir + "/.meta.json"), let meta = try? JSON.parse(metaData),
+              let chat = meta["chat"]?.string, let name = meta["name"]?.string, let size = meta["size"]?.int, let sha = meta["sha256"]?.string else {
+            // Already sent and cleaned up: answer as the first time did.
+            if case .done(let r) = try clientIDs.claimPeek("send.file:" + clientID) { return try unwrap(r) }
+            throw BanterError.bad("send.file must come before send.file.chunk")
+        }
+        let file = dir + "/" + name
+        let have = ((try? FileManager.default.attributesOfItem(atPath: file))?[.size] as? NSNumber)?.int64Value ?? 0
+        guard offset == have else {
+            throw BanterError("bad_request", "expected offset \(have)", extra: [("expected_offset", .int(have))])
+        }
+        guard have + Int64(data.count) <= size else { throw BanterError.bad("chunk runs past the declared size") }
+        if !data.isEmpty {
+            guard let fh = FileHandle(forWritingAtPath: file) else { throw BanterError("internal", "can't write the staged file") }
+            fh.seekToEndOfFile()
+            fh.write(data)
+            try? fh.close()
+        }
+        let now = have + Int64(data.count)
+        guard now == size else { return .object([("state", .string("receiving")), ("offset", .int(now))]) }
+        guard SHA256.hex(fileAt: file) == sha else {
+            try? FileManager.default.removeItem(atPath: dir)
+            throw BanterError.bad("sha256 doesn't match; start the upload again")
+        }
+        let result = try sendStagedFile(chat: chat, path: file, name: name, size: size, clientID: clientID)
+        try? FileManager.default.removeItem(atPath: dir)
+        return result
+    }
+
+    public func sendStagedFile(chat: String, path: String, name: String, size: Int64, clientID: String) throws -> JSON {
+        try once(clientID, method: "send.file") {
+            let store = try openStore()
+            let (t, chatRowID) = try target(store, chat: chat)
+            let since = try store.maxRowID()
+            _ = try agent.call("send.file", .object([("chat", t.json), ("path", .string(path))]), timeout: 60)
+            return try wait("send.file") { s in
+                for r in try s.db.query("""
+                    SELECT m.guid, IFNULL(a.transfer_state, 0) AS ts, IFNULL(m.error, 0) AS err FROM message m
+                    JOIN chat_message_join j ON j.message_id = m.ROWID
+                    JOIN message_attachment_join maj ON maj.message_id = m.ROWID JOIN attachment a ON a.ROWID = maj.attachment_id
+                    WHERE j.chat_id = ? AND m.ROWID > ? AND m.is_from_me = 1 AND a.transfer_name = ? AND a.total_bytes = ?
+                    """, [.int(chatRowID), .int(since), .text(name), .int(size)]) {
+                    // Messages marks a transfer it couldn't make with state 6 and an error on the row.
+                    if (r.int("ts") ?? 0) == 6 || (r.int("err") ?? 0) != 0 {
+                        throw BanterError("unconfirmed", "Messages couldn't send the file (error \(r.int("err") ?? 0))", reason: "send_failed")
+                    }
+                    if (r.int("ts") ?? 0) == 5, let g = r.string("guid"), let m = try s.message(guid: g) { return confirmed(m) }
+                }
+                return nil
+            }
+        }
+    }
+
+    /// Sends a file already on the Mac (MCP's send_message with a path): copied into the outbox
+    /// first so agent and Messages read a stable copy.
+    public func sendLocalFile(chat: String, path: String, clientID: String) throws -> JSON {
+        let fm = FileManager.default
+        guard fm.isReadableFile(atPath: path) else { throw BanterError.notFound("no readable file at \(path)") }
+        let name = (path as NSString).lastPathComponent
+        let dir = paths.outbox + "/" + clientID
+        try BanterPaths.ensureDirectory(paths.outbox, mode: 0o700)
+        try BanterPaths.ensureDirectory(dir, mode: 0o700)
+        let staged = dir + "/" + name
+        if !fm.fileExists(atPath: staged) { try fm.copyItem(atPath: path, toPath: staged) }
+        let size = ((try fm.attributesOfItem(atPath: staged))[.size] as? NSNumber)?.int64Value ?? 0
+        let r = try sendStagedFile(chat: chat, path: staged, name: name, size: size, clientID: clientID)
+        try? fm.removeItem(atPath: dir)
+        return r
+    }
+
+    /// Outgoing files that were never confirmed are deleted after a day.
+    public func cleanOutbox(olderThan age: TimeInterval = 86_400) {
+        let fm = FileManager.default
+        guard let items = try? fm.contentsOfDirectory(atPath: paths.outbox) else { return }
+        for i in items {
+            let p = paths.outbox + "/" + i
+            if let m = (try? fm.attributesOfItem(atPath: p))?[.modificationDate] as? Date, now().timeIntervalSince(m) > age {
+                try? fm.removeItem(atPath: p)
+            }
+        }
+    }
+
+    // MARK: rich actions
+
+    func requireCapability(_ method: String) throws {
+        let caps = agent.capabilities()
+        let state = caps[method] ?? "unknown"
+        guard state == "ok" else {
+            if state == "agent_down" { throw BanterError("agent_down", "banterd agent isn't running") }
+            throw BanterError("unavailable", "\(method) is \(state)", reason: state)
+        }
+    }
+
+    func targetMessage(_ s: MessageStore, guid: String) throws -> Row {
+        guard let r = try s.db.query(s.messageSelect + " WHERE m.guid = ?", [.text(guid)]).first else {
+            throw BanterError.notFound("no message \(guid)")
+        }
+        return r
+    }
+
+    public func react(chat: String, guid: String, part: Int, kind: String, emoji: String?, remove: Bool, clientID: String) throws -> JSON {
+        guard let k = Reactions.kinds.firstIndex(of: kind), kind != "sticker" else { throw BanterError.bad("kind must be one of love, like, dislike, laugh, emphasize, question, emoji") }
+        if kind == "emoji", emoji?.isEmpty != false { throw BanterError.bad("emoji reactions need emoji") }
+        return try once(clientID, method: "react") {
+            try requireCapability("react")
+            let store = try openStore()
+            let (t, _) = try target(store, chat: chat)
+            _ = try targetMessage(store, guid: guid)
+            let since = try store.maxRowID()
+            var params: [(String, JSON)] = [("chat", t.json), ("guid", .string(guid)), ("part", .int(Int64(part))), ("kind", .string(kind)), ("remove", .bool(remove))]
+            if let emoji { params.append(("emoji", .string(emoji))) }
+            _ = try agent.call("react", .object(params), timeout: 30)
+            let type = Int64((remove ? 3000 : 2000) + k)
+            return try wait("react") { s in
+                let n = try s.db.scalarInt("""
+                    SELECT count(*) FROM message WHERE ROWID > ? AND is_from_me = 1 AND associated_message_type = ?
+                    AND associated_message_guid IN (?, ?)
+                    """, [.int(since), .int(type), .text("p:\(part)/\(guid)"), .text(part == 0 ? "bp:\(guid)" : "p:\(part)/\(guid)")]) ?? 0
+                guard n > 0 else { return nil }
+                return confirmed(try s.message(guid: guid) ?? .null)
+            }
+        }
+    }
+
+    public func reply(chat: String, guid: String, part: Int, text: String, clientID: String) throws -> JSON {
+        guard !text.isEmpty else { throw BanterError.bad("text is empty") }
+        return try once(clientID, method: "reply") {
+            try requireCapability("reply")
+            let store = try openStore()
+            let (t, _) = try target(store, chat: chat)
+            _ = try targetMessage(store, guid: guid)
+            let since = try store.maxRowID()
+            _ = try agent.call("reply", .object([("chat", t.json), ("guid", .string(guid)), ("part", .int(Int64(part))), ("text", .string(text))]), timeout: 30)
+            return try wait("reply") { s in
+                guard let g = try s.db.query("SELECT guid FROM message WHERE ROWID > ? AND is_from_me = 1 AND thread_originator_guid = ? ORDER BY ROWID DESC LIMIT 1",
+                                             [.int(since), .text(guid)]).first?.string("guid") else { return nil }
+                return confirmed(try s.message(guid: g) ?? .null)
+            }
+        }
+    }
+
+    public func edit(guid: String, part: Int, text: String, clientID: String) throws -> JSON {
+        guard !text.isEmpty else { throw BanterError.bad("text is empty") }
+        return try once(clientID, method: "edit") {
+            try requireCapability("edit")
+            let store = try openStore()
+            let r = try targetMessage(store, guid: guid)
+            guard r.bool("is_from_me") else { throw BanterError("refused", "only your own messages can be edited") }
+            guard r.string("service") == "iMessage" else { throw BanterError("refused", "only iMessages can be edited") }
+            let sent = AppleTime.date(fromChatDB: r.int("date")) ?? .distantPast
+            guard now().timeIntervalSince(sent) <= 15 * 60 else { throw BanterError("refused", "messages can only be edited for 15 minutes") }
+            let summary = SummaryInfo.decode(r.data("message_summary_info"))
+            guard summary.edits.filter({ $0.part == part }).count < 5 else { throw BanterError("refused", "a message can be edited 5 times") }
+            guard let chat = r.string("chat_guid") else { throw BanterError.notFound("message \(guid) has no chat") }
+            let (t, _) = try target(store, chat: chat)
+            let before = r.int("date_edited") ?? 0
+            _ = try agent.call("edit", .object([("chat", t.json), ("guid", .string(guid)), ("part", .int(Int64(part))), ("text", .string(text))]), timeout: 30)
+            return try wait("edit") { s in
+                let now = try s.db.scalarInt("SELECT IFNULL(date_edited, 0) FROM message WHERE guid = ?", [.text(guid)]) ?? 0
+                guard now > before else { return nil }
+                return confirmed(try s.message(guid: guid) ?? .null)
+            }
+        }
+    }
+
+    public func unsend(guid: String, part: Int, clientID: String) throws -> JSON {
+        try once(clientID, method: "unsend") {
+            try requireCapability("unsend")
+            let store = try openStore()
+            let r = try targetMessage(store, guid: guid)
+            guard r.bool("is_from_me") else { throw BanterError("refused", "only your own messages can be unsent") }
+            guard r.string("service") == "iMessage" else { throw BanterError("refused", "only iMessages can be unsent") }
+            let sent = AppleTime.date(fromChatDB: r.int("date")) ?? .distantPast
+            guard now().timeIntervalSince(sent) <= 2 * 60 else { throw BanterError("refused", "messages can only be unsent for 2 minutes") }
+            guard let chat = r.string("chat_guid") else { throw BanterError.notFound("message \(guid) has no chat") }
+            let (t, _) = try target(store, chat: chat)
+            _ = try agent.call("unsend", .object([("chat", t.json), ("guid", .string(guid)), ("part", .int(Int64(part)))]), timeout: 30)
+            return try wait("unsend") { s in
+                guard let row = try s.db.query("SELECT \(s.mcol("message_summary_info")) AS msi, \(s.mcol("date_retracted")) AS dr FROM message m WHERE m.guid = ?", [.text(guid)]).first else { return nil }
+                let info = SummaryInfo.decode(row.data("msi"))
+                guard info.retractedParts.contains(part) || (row.int("dr") ?? 0) > 0 else { return nil }
+                return confirmed(try s.message(guid: guid) ?? .null)
+            }
+        }
+    }
+
+    public func markRead(chat: String, clientID: String) throws -> JSON {
+        try once(clientID, method: "chat.markRead") {
+            try requireCapability("chat.markRead")
+            let store = try openStore()
+            let (t, chatRowID) = try target(store, chat: chat)
+            _ = try agent.call("chat.markRead", .object([("chat", t.json)]), timeout: 30)
+            return try wait("chat.markRead") { s in
+                let unread = try s.db.scalarInt("""
+                    SELECT count(*) FROM chat_message_join j JOIN message m ON m.ROWID = j.message_id
+                    WHERE j.chat_id = ? AND m.is_read = 0 AND m.is_from_me = 0 AND IFNULL(\(s.mcol("item_type")), 0) = 0
+                    AND m.is_finished = 1 AND IFNULL(\(s.mcol("associated_message_type")), 0) = 0
+                    """, [.int(chatRowID)]) ?? 0
+                guard unread == 0 else { return nil }
+                return .object([("state", .string("confirmed")), ("chat", try s.chat(guid: chat) ?? .null)])
+            }
+        }
+    }
+
+    public func setTyping(chat: String, on: Bool) throws -> JSON {
+        try requireCapability("typing.set")
+        let store = try openStore()
+        let (t, _) = try target(store, chat: chat)
+        _ = try agent.call("typing.set", .object([("chat", t.json), ("on", .bool(on))]), timeout: 15)
+        return .object([("state", .string("best_effort"))])
+    }
+}
+
+extension ClientIDStore {
+    /// Looks without claiming.
+    func claimPeek(_ id: String) throws -> Claim {
+        let c = try claim(id)
+        if c == .fresh { try finish(id, result: nil) }
+        return c
+    }
+}

@@ -315,15 +315,15 @@ private slots:
         QVERIFY(!QFile::exists(cache.partialPath("g2", "thumb")));
     }
 
-    void cacheChecksPhotoHashes() {
+    void cacheKeysPhotosByTheirHash() {
         QTemporaryDir dir;
         Cache cache(dir.path(), 1024 * 1024);
-        const QString sha = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
-        QVERIFY(!cache.storePhoto(sha, "image/jpeg", "not hello").size());
-        QVERIFY(cache.storePhoto(sha, "image/jpeg", "hello").size());
-        // AddressBook's own hashes aren't SHA-256; those are taken as keys.
-        QVERIFY(cache.storePhoto("ab12", "image/jpeg", "anything").size());
+        const QString path = cache.storePhoto("ab12", "image/jpeg", "jpeg bytes");
+        QVERIFY(path.endsWith("ab12.jpg"));
+        QCOMPARE(cache.photo("ab12"), path);
+        QVERIFY(cache.photo("cd34").isEmpty());
         QVERIFY(cache.storePhoto("../escape", "image/jpeg", "x").isEmpty());
+        QVERIFY(cache.storePhoto("ab12", "image/jpeg", QByteArray()).isEmpty());
     }
 
     void cacheEvictsLeastRecentlyUsedOverItsCap() {
@@ -536,11 +536,14 @@ private slots:
         QTRY_COMPARE(backend.heldCount(), 1);
         QCOMPARE(mac.requests("react").size(), 0);
         QTRY_VERIFY(lastRow(backend.threadModel()).value("held").toString().contains("held"));
-        // Plain sends still go while locked.
+        // Plain sends still go while locked; banterd reports them unknown
+        // and tries anyway.
+        mac.inject({{"cmd", "capabilities"}, {"capabilities", QJsonObject{{"send.text", "unknown"}}}});
+        QTRY_COMPARE(backend.capability("send.text"), QString("unknown"));
         backend.sendText("leaving now");
         QTRY_COMPARE_WITH_TIMEOUT(mac.serverMessagesWithText("leaving now"), 1, 10000);
 
-        mac.inject({{"cmd", "capabilities"}, {"capabilities", QJsonObject{{"react", "ok"}, {"chat.markRead", "ok"}}}});
+        mac.inject({{"cmd", "capabilities"}, {"capabilities", QJsonObject{{"react", "ok"}, {"chat.markRead", "ok"}, {"send.text", "ok"}}}});
         QTRY_COMPARE_WITH_TIMEOUT(backend.heldCount(), 0, 10000);
         QTRY_VERIFY(!backend.locked());
         QTRY_COMPARE(backend.store()->message(guid).value("reactions").toArray().size(), 1);

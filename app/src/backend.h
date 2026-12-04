@@ -183,7 +183,7 @@ private:
     QString enqueue(const QString &method, const QString &chat, const QJsonObject &params, const QString &reason = {});
     void pump();
     void finishWrite(const QString &clientId, const QJsonValue &result, const RpcError &error);
-    void sendFileChunks(const QString &clientId, const QString &path, qint64 size);
+    void sendFileChunks(const QString &clientId, const QString &path, qint64 size, qint64 from);
 
     void fetchPhoto(const QString &contactId, const QString &chat, const QString &hash) const;
     void fetchAttachment(const QString &guid, const QString &variant, std::function<void(const QString &path)> done = {}) const;

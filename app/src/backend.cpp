@@ -934,7 +934,7 @@ QString Backend::enqueue(const QString &method, const QString &chat, const QJson
     item.method = method;
     item.params = params;
     item.params["client_id"] = item.clientId;
-    item.state = state == "ok" || state == "offline" ? "queued" : "held";
+    item.state = state == "ok" || state == "offline" || state == "unknown" ? "queued" : "held";
     item.error = item.state == "held" ? state : QString();
     item.created = QDateTime::currentDateTimeUtc();
     m_store->addOutbox(item);
@@ -953,7 +953,8 @@ void Backend::pump() {
             m_store->updateOutbox(item.clientId, "failed", explainCapability(item.method));
             continue;
         }
-        if (state != "ok") {
+        // `unknown` means banterd will try and confirm against chat.db.
+        if (state != "ok" && state != "unknown") {
             if (item.state != "held" || item.error != state)
                 m_store->updateOutbox(item.clientId, "held", state);
             continue;
@@ -973,7 +974,10 @@ void Backend::pump() {
                                           finishWrite(clientId, result, error);
                                           return;
                                       }
-                                      sendFileChunks(clientId, path, size);
+                                      // banterd says how much of this upload it
+                                      // already holds, so a retry resumes there.
+                                      sendFileChunks(clientId, path, size,
+                                                     qint64(result.toObject().value("offset").toDouble()));
                                   },
                                   20000);
         } else {
@@ -987,7 +991,7 @@ void Backend::pump() {
     }
 }
 
-void Backend::sendFileChunks(const QString &clientId, const QString &path, qint64 size) {
+void Backend::sendFileChunks(const QString &clientId, const QString &path, qint64 size, qint64 from) {
     // 192 KiB of bytes is 256 KiB of base64, the protocol's chunk limit.
     const qint64 chunk = 192 * 1024;
     auto sendFrom = std::make_shared<std::function<void(qint64)>>();
@@ -1006,11 +1010,12 @@ void Backend::sendFileChunks(const QString &clientId, const QString &path, qint6
                                       finishWrite(clientId, result, error);
                                       return;
                                   }
-                                  (*sendFrom)(next);
+                                  const QJsonValue offset = result.toObject().value("offset");
+                                  (*sendFrom)(offset.isDouble() ? qint64(offset.toDouble()) : next);
                               },
                               next >= size ? (deadlineSeconds("send.file") + 15) * 1000 : 30000);
     };
-    (*sendFrom)(0);
+    (*sendFrom)(qBound<qint64>(0, from, size));
 }
 
 void Backend::finishWrite(const QString &clientId, const QJsonValue &result, const RpcError &error) {
@@ -1033,7 +1038,8 @@ void Backend::finishWrite(const QString &clientId, const QJsonValue &result, con
             }
         }
         if (item.method == "chat.markRead") {
-            QJsonObject chat = m_store->chat(item.chat);
+            const QJsonObject answered = result.toObject().value("chat").toObject();
+            QJsonObject chat = answered.isEmpty() ? m_store->chat(item.chat) : answered;
             if (!chat.isEmpty() && chat.value("unread").toInt() != 0) {
                 chat["unread"] = 0;
                 m_store->upsertChat(chat);

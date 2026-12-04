@@ -97,12 +97,8 @@ QString Cache::storePhoto(const QString &hash, const QString &mime, const QByteA
     static const QRegularExpression safe("^[A-Za-z0-9._-]{1,128}$");
     if (!safe.match(hash).hasMatch() || data.isEmpty())
         return {};
-    // A photo's hash is a SHA-256 of its bytes when banterd can compute one;
-    // when it's that shape, hold the bytes to it.
-    static const QRegularExpression sha("^[0-9a-f]{64}$");
-    if (sha.match(hash).hasMatch()
-        && QString::fromLatin1(QCryptographicHash::hash(data, QCryptographicHash::Sha256).toHex()) != hash)
-        return {};
+    // banterd's hash names the photo, not its bytes, so it's a key here; a
+    // photo that changes on the Mac arrives under a new one.
     const QString target = m_directory + "/photos/" + hash + "." + extensionFor(mime);
     QSaveFile file(target);
     if (!file.open(QIODevice::WriteOnly))

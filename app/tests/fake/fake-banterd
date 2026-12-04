@@ -251,11 +251,12 @@ class Fake:
         if cid in self.s["client_ids"]:
             return self.s["client_ids"][cid]
         state = self.s["caps"].get(method, "not_built")
-        if state != "ok":
+        # Like banterd, an unknown capability is tried rather than refused.
+        if state not in ("ok", "unknown"):
             raise Err("unavailable", "%s is %s" % (method, state), data={"reason": state})
         if method == "send.file":
-            self.uploads[cid] = {"params": params, "data": b""}
-            return {"state": "receiving"}
+            up = self.uploads.setdefault(cid, {"params": params, "data": b""})
+            return {"state": "receiving", "offset": len(up["data"])}
         result = self.perform(method, params)
         self.s["client_ids"][cid] = result
         self.save()
@@ -293,7 +294,7 @@ class Fake:
                 raise Err("not_found", "no such chat")
             chat["unread"] = 0
             self.event("chat.changed", {"chat": self.chat_object(p["chat"])})
-            return {"state": "confirmed", "message": None}
+            return {"state": "confirmed", "chat": self.chat_object(p["chat"])}
         if not target:
             raise Err("not_found", "no such message")
         if method == "react":
@@ -326,11 +327,11 @@ class Fake:
         if not up:
             raise Err("not_found", "no upload for that client_id")
         if p.get("offset") != len(up["data"]):
-            raise Err("bad_request", "chunk out of order", -32602)
+            raise Err("bad_request", "chunk out of order", -32602, {"expected_offset": len(up["data"])})
         up["data"] += base64.b64decode(p.get("data", ""))
         params = up["params"]
         if len(up["data"]) < params["size"]:
-            return {"state": "receiving", "received": len(up["data"])}
+            return {"state": "receiving", "offset": len(up["data"])}
         if hashlib.sha256(up["data"]).hexdigest() != params["sha256"]:
             raise Err("bad_request", "sha256 mismatch", -32602)
         guid = "att-%s" % cid[:8]

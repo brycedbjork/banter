@@ -1705,7 +1705,11 @@ QVariantList Backend::checks() const {
     };
     list << capabilityItem(tr("Send through Messages"), "send.text",
                            tr("On %1, click OK on “banterd wants to control Messages”. The prompt is waiting there now.").arg(m_config.host));
-    list << capabilityItem(tr("Tapbacks, replies, edits, read"), "react",
-                           tr("Turn on banterd in System Settings › Privacy & Security › Accessibility on %1.").arg(m_config.host));
+    // Rich actions are optional: reading and sending work without them, so
+    // they never hold the first-run screen.
+    QVariantMap rich = capabilityItem(tr("Tapbacks, replies, edits, read"), "react",
+                           tr("Turn on banterd in System Settings › Privacy & Security › Accessibility on %1. If it's already on, remove it with − and run banterd grants there again.").arg(m_config.host));
+    rich.insert("optional", true);
+    list << rich;
     return list;
 }

@@ -12,7 +12,7 @@ Rectangle {
 
     readonly property bool allDone: {
         for (const check of backend.checks)
-            if (check.state !== "done" && check.state !== "next") return false
+            if (!check.optional && check.state !== "done" && check.state !== "next") return false
         return backend.checks.length > 0
     }
 
@@ -166,6 +166,9 @@ Rectangle {
                 color: theme.muted
                 font.family: theme.font
                 font.pixelSize: 12
+                // The hint is a way in too, so a pointer never gets stuck here.
+                TapHandler { enabled: !backend.askToConnect; onTapped: firstRun.finished() }
+                HoverHandler { enabled: !backend.askToConnect; cursorShape: Qt.PointingHandCursor }
             }
         }
     }

@@ -1696,6 +1696,11 @@ QVariantList Backend::checks() const {
             return item(title, "waiting", tr("waiting"), grantDetail);
         if (state == "locked")
             return item(title, "waiting", tr("locked"), tr("Unlock %1's screen.").arg(m_config.host));
+        // banterd reports sends `unknown` while the Mac's screen is locked: it
+        // still tries them and confirms each against chat.db, and they go.
+        if (state == "unknown" && method.startsWith("send."))
+            return item(title, "done", tr("screen locked"),
+                        tr("%1 is locked. banterd still sends, and banter shows each as sent only once it's in Messages.").arg(m_config.host));
         return item(title, "waiting", tr("waiting"), explainCapability(method));
     };
     list << capabilityItem(tr("Send through Messages"), "send.text",

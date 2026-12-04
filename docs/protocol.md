@@ -99,7 +99,7 @@ A server whose protocol differs answers `bad_request` with `data.supported: [1]`
 `Capabilities` maps each write method to `ok`, `locked`, `no_grant`, `messages_down`, `agent_down`, `unknown` or `not_built`:
 `{ "send.text": "ok", "send.file": "ok", "react": "ok", "reply": "ok", "edit": "ok", "unsend": "ok", "chat.markRead": "ok", "typing.set": "ok" }`
 
-Sends go through Messages' AppleScript; the other methods drive Messages' window through Accessibility. So the rich methods are `locked` while the screen is locked or another user has the console, `no_grant` without the Accessibility grant, and `messages_down` while Messages isn't running. Sends need the Automation grant (`no_grant` without it) and report `unknown` while the screen is locked: banterd tries them, and confirms against chat.db as usual.
+Sends go through Messages' AppleScript; the other methods drive Messages' window through Accessibility. So the rich methods are `no_grant` without the Accessibility grant (even while the screen is locked, since unlocking alone wouldn't help), `locked` while the screen is locked or another user has the console, and `messages_down` while Messages isn't running. Sends need the Automation grant (`no_grant` without it) and report `unknown` while the screen is locked: banterd tries them, and confirms against chat.db as usual.
 
 ### `subscribe`
 `{ "cursor": "…" | null }` → `{ "cursor": "…", "replayed": 37 }`

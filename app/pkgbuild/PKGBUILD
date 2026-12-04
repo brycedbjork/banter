@@ -1,0 +1,24 @@
+pkgname=banter
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='iMessage on Omarchy, through a Mac you own'
+arch=('x86_64' 'aarch64')
+url='https://github.com/brycedbjork/banter'
+license=('MIT')
+depends=('qt6-base' 'qt6-declarative' 'qt6-wayland' 'qt6-svg' 'openssh' 'xdg-desktop-portal')
+makedepends=('gcc' 'make')
+source=()
+sha256sums=()
+
+build() {
+  cd "$startdir/.."
+  ./bin/build
+}
+
+package() {
+  cd "$startdir/.."
+  install -Dm755 build/banter "$pkgdir/usr/bin/banter"
+  install -Dm644 ../LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 "$startdir/banter.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/banter.svg"
+  install -Dm644 "$startdir/banter.desktop" "$pkgdir/usr/share/applications/banter.desktop"
+}

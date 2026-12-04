@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Name=banter
+Comment=Read and answer iMessages through your Mac
+Exec=banter
+Icon=banter
+Terminal=false
+Categories=Network;InstantMessaging;
+StartupWMClass=banter
+Actions=QuickReply;
+
+[Desktop Action QuickReply]
+Name=Quick reply
+Exec=banter quick-reply

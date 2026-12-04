@@ -1,0 +1,82 @@
+# banter (the app)
+
+![banter in Ponzu Light, a made-up conversation](docs/main-ponzu-light.png)
+
+`banter` reads and answers your iMessages on Omarchy through a Mac you own. It starts `ssh -T -o BatchMode=yes <host> banterd serve` and speaks [protocol v1](../docs/protocol.md) over that pipe, keeps a local copy so it opens instantly and reads offline, and follows the Omarchy theme, language and window rounding live.
+
+C++ and Qt Quick, built with `qmake6` into one binary, installed as an Arch package so it's in the app launcher.
+
+## Install
+
+```sh
+bin/install      # builds, then makepkg -fsi: binary, .desktop entry, icon
+```
+
+The Mac needs `banterd` (see [`../banterd`](../banterd)) and SSH access with a key (`BatchMode=yes` never prompts). banter connects to `workstation` unless `~/.config/banter/config.json` says otherwise:
+
+```json
+{ "host": "my-mac", "remote_command": ["/opt/homebrew/bin/banterd", "serve"], "cache_mb": 1024 }
+```
+
+`banter --host my-mac` overrides the host for one run. The first run checks what the Mac still needs (SSH, banterd, Full Disk Access, Messages automation) and says how to fix each.
+
+## Where it keeps things
+
+| | |
+|---|---|
+| `~/.local/share/banter/banter.db` | SQLite mirror of chats and messages banter has seen, the cursor it resumes from, and the queue of writes the Mac hasn't confirmed |
+| `~/.cache/banter/` | attachments and contact photos, checked against their SHA-256 before use, evicted oldest-used first past `cache_mb` |
+
+A different Mac (or a rebuilt `chat.db`) has a new `db_id`, and banter drops its copy and resyncs.
+
+## Offline, locked, not built
+
+- **Offline**: banter shows what's saved, retries on the protocol's backoff (1, 2, 4, 8, 16, 30 s), and queues sends. Each write carries a `client_id`, kept with the queued write, so a retry after a dropped connection never sends twice. `x` cancels one that hasn't gone.
+- **Locked**: actions that need the Mac's screen (tapbacks, replies, edits, unsends, mark-as-read) are held and marked as held, then sent when `banterd` says the capability is back. Plain messages still send.
+- **Not built**: when `banterd` reports a capability as `not_built`, the action says so instead of pretending.
+
+## Notifications and quick reply
+
+banter posts one desktop notification per chat over `org.freedesktop.Notifications`, with Reply, 👍 and Mark read when the Mac can do them. Reply opens a small floating window. To open it from anywhere, add a key in `~/.config/hypr/bindings.lua`, and float the window by its title:
+
+```lua
+o.bind("SUPER + ALT + M", "Reply in banter", "banter quick-reply")
+o.window({ class = "^banter$", title = "^banter · quick reply$" }, { float = true, center = true })
+```
+
+`banter quick-reply` hands the request to a running banter over D-Bus, or starts one in the background. Notifications need banter running: `banter --background` starts it without a window (closing the window then hides it instead of quitting), for example from `~/.config/hypr/autostart.lua`.
+
+## Keys
+
+| Key | Does |
+|---|---|
+| `ctrl j` / `ctrl k` | Next / previous chat |
+| `ctrl u` | Next unread chat |
+| `/` | Search people and messages (`tab` narrows to this chat) |
+| `ctrl f` | Find in this chat |
+| `ctrl n` | Go to a chat |
+| `ctrl p` | Pin chat (here, not on the Mac) |
+| `↵` / `⇧ ↵` | Send / new line |
+| `↑` | Edit your last message |
+| `ctrl o` / `ctrl v` | Attach a file / paste an image |
+| `alt ↑↓` | Pick a message |
+| `1`–`6` | Tapback on the picked message |
+| `r` `e` `u` `y` | Reply, edit, unsend, copy the picked message |
+| `space` | Open the picked message's attachment |
+| `x` | Cancel a send that hasn't gone |
+| `esc` | Back to typing; in a narrow window, back to the list |
+| `ctrl r` | Retry the connection now |
+| `?` | Every key |
+| `ctrl q` | Quit (asks if something is still waiting to send) |
+
+## Develop
+
+```sh
+bin/build        # build/banter
+bin/test         # Qt Test, offscreen, against tests/fake/fake-banterd
+bin/harness      # screenshots of every state in Ponzu Light and Dark, to screenshots/
+BANTER_COMMAND='["python3","tests/fake/fake-banterd","--state","/tmp/fake.json"]' \
+  BANTER_DATA_DIR=/tmp/banter-data BANTER_CACHE_DIR=/tmp/banter-cache build/banter
+```
+
+`tests/fake/fake-banterd` is a stand-in for `banterd serve` with made-up people and conversations; it also drops connections, expires cursors, corrupts attachments and changes capabilities on cue for the tests. Screenshots here come from it, never from real messages.

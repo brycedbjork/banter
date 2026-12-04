@@ -1,1 +1,9 @@
-{}
+{
+  "%n message(s) waiting to send": { "one": "%n message waiting to send", "other": "%n messages waiting to send" },
+  "%n waiting to send": { "one": "%n waiting to send", "other": "%n waiting to send" },
+  "%n held": { "one": "%n held", "other": "%n held" },
+  "%n replies in thread ›": { "one": "%n reply in thread ›", "other": "%n replies in thread ›" },
+  "%n chats": { "one": "%n chat", "other": "%n chats" },
+  "%1 · %n people": { "one": "%1 · %n person", "other": "%1 · %n people" },
+  "%1 min left · %n edits left": { "one": "%1 min left · %n edit left", "other": "%1 min left · %n edits left" }
+}

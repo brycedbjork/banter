@@ -183,6 +183,11 @@ public protocol MessagesUI: AnyObject {
     func perform(_ el: Element, action: String) throws
     func showMenu(_ el: Element) throws
     func menuItem(identifier: String, timeout: TimeInterval) throws -> Element
+    /// A context-menu item by title (a trailing ellipsis ignored), once the open menu shows it.
+    func menuItem(titled titles: [String], timeout: TimeInterval) throws -> Element
+    /// Whether the reply view (the thread's own transcript, whose composer sends into the
+    /// thread) is open.
+    func replyViewIsOpen() -> Bool
     /// The tapback picker's button for a reaction id (heart, thumbsUp, … or an emoji).
     func tapbackButton(id: String, timeout: TimeInterval) throws -> Element
     func isSelected(_ el: Element) -> Bool
@@ -236,6 +241,32 @@ public final class UIRichActions<UI: MessagesUI>: RichActions {
     static var tapbackIDs: [String: String] { TapbackIDs.map }
 }
 
+/// Accessibility action and menu titles, compared the way Messages varies them.
+public enum ActionTitle {
+    /// An action's title: "Name:Reply…\nTarget:0x0\nSelector:(null)" is "Reply…".
+    public static func of(_ raw: String) -> String {
+        guard raw.hasPrefix("Name:") else { return raw }
+        return String(raw.dropFirst(5).prefix { $0 != "\n" })
+    }
+
+    /// A title without a trailing ellipsis: Messages on macOS 26.7 calls the action "Reply…"
+    /// where ChatKit's string (and earlier releases) say "Reply".
+    public static func bare(_ s: String) -> String {
+        var t = s.trimmingCharacters(in: .whitespaces)
+        if t.hasSuffix("…") { t.removeLast() } else if t.hasSuffix("...") { t.removeLast(3) }
+        return t.trimmingCharacters(in: .whitespaces)
+    }
+
+    /// The first of `names` whose title is one of `titles`, ignoring a trailing ellipsis.
+    public static func match(_ names: [String], _ titles: [String]) -> String? {
+        for t in titles {
+            let want = bare(t)
+            if let n = names.first(where: { bare(of($0)) == want }) { return n }
+        }
+        return nil
+    }
+}
+
 enum TapbackIDs {
     static let map = ["love": "heart", "like": "thumbsUp", "dislike": "thumbsDown",
                              "laugh": "ha", "emphasize": "exclamation", "question": "questionMark"]
@@ -250,14 +281,32 @@ extension UIRichActions {
         }
     }
 
-    func fail(_ m: String) -> BanterError { BanterError("internal", "Messages UI: \(m)") }
+    /// An internal error at a named step, shaped like the ones `step` makes.
+    func fail(at what: String, _ m: String) -> BanterError { BanterError("internal", "\(what): Messages UI: \(m)") }
+
+    /// Runs one Accessibility step and names it in any internal error, so a failure says which
+    /// step broke ("reply: perform Reply…: Messages UI: …") in error.message and the agent log.
+    /// Never put message text in a step's name.
+    func step<T>(_ what: String, _ body: () throws -> T) throws -> T {
+        do {
+            return try body()
+        } catch var e as BanterError where e.kind == "internal" {
+            e.message = "\(what): \(e.message)"
+            throw e
+        }
+    }
+
+    static func title(ofAction raw: String) -> String { ActionTitle.of(raw) }
+    static func match(_ names: [String], _ titles: [String]) -> String? { ActionTitle.match(names, titles) }
 
     func action(_ el: UI.Element, titled titles: [String]) -> String? {
-        let names = ui.actionNames(el)
-        for t in titles {
-            if let n = names.first(where: { $0 == t || $0.hasPrefix("Name:\(t)\n") || $0 == "Name:\(t)" }) { return n }
-        }
-        return nil
+        Self.match(ui.actionNames(el), titles)
+    }
+
+    /// The titles an element offers, for error messages (UI strings only, never message text).
+    func offered(_ el: UI.Element) -> String {
+        let t = ui.actionNames(el).map { Self.title(ofAction: $0) }.filter { !$0.hasPrefix("AX") }
+        return t.isEmpty ? "none" : t.prefix(24).joined(separator: ", ")
     }
 
     /// Opens the message and returns its bubble, keeping the chat's draft as it was.
@@ -268,11 +317,11 @@ extension UIRichActions {
     }
 
     func withMessage<T>(_ chat: ChatTarget, guid: String, part: Int, _ body: (UI.Element) throws -> T) throws -> T {
-        try openChat(chat)
+        try step("open the chat") { try openChat(chat) }
         let field = try? ui.bodyField(timeout: 1.5)
         let draft = field.map { ui.value($0) }
-        try ui.open(.message(guid: guid, part: part))
-        let cell = try ui.selectedMessageCell(timeout: 2)
+        try step("open the message link") { try ui.open(.message(guid: guid, part: part)) }
+        let cell = try step("find the selected bubble") { try ui.selectedMessageCell(timeout: 2) }
         let result = try body(cell)
         if let draft, let f = try? ui.bodyField(timeout: 1), ui.value(f) != draft {
             try? ui.setValue(f, draft)
@@ -287,23 +336,25 @@ extension UIRichActions {
         try serialized {
             try withMessage(chat, guid: guid, part: part) { cell in
                 if kind != "emoji", !remove, let title = strings.directTapback[kind], let a = action(cell, titled: [title]) {
-                    try ui.perform(cell, action: a)
+                    try step("perform \(Self.title(ofAction: a))") { try ui.perform(cell, action: a) }
                     return
                 }
                 if kind == "emoji" {
                     guard let emoji, !emoji.isEmpty else { throw BanterError("bad_request", "emoji reaction needs emoji") }
                     if !remove { throw BanterError("unavailable", "adding a custom emoji tapback isn't built yet", reason: "not_built") }
                 }
-                guard let a = action(cell, titled: strings.react) else { throw fail("no React action on the bubble") }
-                try ui.perform(cell, action: a)
+                guard let a = action(cell, titled: strings.react) else {
+                    throw fail(at: "find the React action", "the bubble offers no \(strings.react.joined(separator: " or ")) action (it offers: \(offered(cell)))")
+                }
+                try step("perform \(Self.title(ofAction: a))") { try ui.perform(cell, action: a) }
                 ui.sleep(0.75) // the picker animates in
                 let id = kind == "emoji" ? (emoji ?? "") : (Self.tapbackIDs[kind] ?? kind)
-                let button = try ui.tapbackButton(id: id, timeout: 1.5)
+                let button = try step("find the tapback picker's \(id) button") { try ui.tapbackButton(id: id, timeout: 1.5) }
                 let want = !remove
                 if ui.isSelected(button) != want {
-                    try ui.press(button)
+                    try step("press the \(id) tapback") { try ui.press(button) }
                     ui.sleep(0.2)
-                    guard ui.isSelected(button) == want else { throw fail("the tapback didn't change") }
+                    guard ui.isSelected(button) == want else { throw fail(at: "press the \(id) tapback", "the tapback didn't change") }
                 }
             }
         }
@@ -313,13 +364,53 @@ extension UIRichActions {
         guard !text.isEmpty else { throw BanterError.bad("empty reply") }
         try serialized {
             try withMessage(chat, guid: guid, part: part) { cell in
-                guard let a = action(cell, titled: [strings.reply]) else { throw fail("no Reply action on the bubble") }
-                try ui.perform(cell, action: a)
-                ui.sleep(0.4)
-                let field = try ui.focusedTextField(timeout: 1.5)
-                try ui.setValue(field, text)
-                try ui.pressReturn(in: field)
+                // The bubble's own Reply action opened the reply view before macOS 26.7; there,
+                // performed in the background, it does nothing, and the bubble's context menu
+                // item "Reply…" opens it. Try the action, then the menu.
+                var opened = false
+                if let a = action(cell, titled: [strings.reply]) {
+                    try step("perform \(Self.title(ofAction: a))") { try ui.perform(cell, action: a) }
+                    opened = waitForReplyView(1)
+                }
+                if !opened {
+                    try step("show the bubble's menu") { try ui.showMenu(cell) }
+                    let item: UI.Element
+                    do {
+                        item = try step("find the menu's \(strings.reply) item") { try ui.menuItem(titled: [strings.reply], timeout: 1) }
+                    } catch let e as BanterError where e.kind == "internal" {
+                        var e = e
+                        e.message += " (the bubble offers: \(offered(cell)))"
+                        throw e
+                    }
+                    try step("press the menu's \(strings.reply) item") { try ui.press(item) }
+                    opened = waitForReplyView(1.5)
+                }
+                // Never type unless the reply view is open: the focused field would be the chat's
+                // own composer, and the text would go out as a plain message.
+                guard opened else { throw fail(at: "open the reply view", "neither the bubble's \(strings.reply) action nor its menu opened it") }
+                let field = try step("find the reply field") { try ui.focusedTextField(timeout: 1.5) }
+                guard ui.replyViewIsOpen() else { throw fail(at: "find the reply field", "the reply view closed") }
+                try step("set the reply text") { try ui.setValue(field, text) }
+                try step("press Return in the reply field") { try ui.pressReturn(in: field) }
+                // Close the reply view once Messages has taken the text, so the chat's draft is
+                // put back into the chat's own composer, not the reply one.
+                for _ in 0..<20 {
+                    if ui.value(field).isEmpty { break }
+                    ui.sleep(0.1)
+                }
+                ui.cancelOverlays()
+                ui.sleep(0.2)
             }
+        }
+    }
+
+    func waitForReplyView(_ timeout: TimeInterval) -> Bool {
+        var waited: TimeInterval = 0
+        while true {
+            if ui.replyViewIsOpen() { return true }
+            if waited >= timeout { return false }
+            ui.sleep(0.1)
+            waited += 0.1
         }
     }
 
@@ -328,17 +419,17 @@ extension UIRichActions {
         try serialized {
             try withMessage(chat, guid: guid, part: part) { cell in
                 if let a = action(cell, titled: [strings.edit]) {
-                    try ui.perform(cell, action: a)
+                    try step("perform \(Self.title(ofAction: a))") { try ui.perform(cell, action: a) }
                 } else {
-                    try ui.showMenu(cell)
-                    let item = try ui.menuItem(identifier: "edit", timeout: 1)
-                    try ui.press(item)
+                    try step("show the bubble's menu") { try ui.showMenu(cell) }
+                    let item = try step("find the menu's Edit item") { try ui.menuItem(identifier: "edit", timeout: 1) }
+                    try step("press the menu's Edit item") { try ui.press(item) }
                 }
                 ui.sleep(0.4)
-                let field = try ui.focusedTextField(timeout: 1.5)
-                try ui.setValue(field, text)
+                let field = try step("find the edit field") { try ui.focusedTextField(timeout: 1.5) }
+                try step("set the edited text") { try ui.setValue(field, text) }
                 ui.sleep(0.25) // Messages ignores Return right after the edit field opens
-                try ui.pressReturn(in: field)
+                try step("press Return in the edit field") { try ui.pressReturn(in: field) }
             }
         }
     }
@@ -349,21 +440,22 @@ extension UIRichActions {
                 guard let a = action(cell, titled: [strings.undoSend]) else {
                     throw BanterError("refused", "Messages doesn't offer Undo Send for this message")
                 }
-                try ui.perform(cell, action: a)
+                try step("perform \(Self.title(ofAction: a))") { try ui.perform(cell, action: a) }
             }
         }
     }
 
     public func markRead(_ chat: ChatTarget) throws {
         try serialized {
-            try openChat(chat)
-            let actions = try ui.selectedConversationActions()
-            if let a = actions.first(where: { $0.hasPrefix("Name:\(strings.markAsRead)") || $0 == strings.markAsRead }) {
-                try ui.performOnSelectedConversation(action: a)
-            } else if actions.contains(where: { $0.hasPrefix("Name:\(strings.markAsUnread)") || $0 == strings.markAsUnread }) {
+            try step("open the chat") { try openChat(chat) }
+            let actions = try step("find the selected conversation") { try ui.selectedConversationActions() }
+            if let a = Self.match(actions, [strings.markAsRead]) {
+                try step("perform \(Self.title(ofAction: a))") { try ui.performOnSelectedConversation(action: a) }
+            } else if Self.match(actions, [strings.markAsUnread]) != nil {
                 return // already read
             } else {
-                throw fail("no Mark as Read action on the conversation")
+                let t = actions.map { Self.title(ofAction: $0) }.filter { !$0.hasPrefix("AX") }
+                throw fail(at: "find Mark as Read", "the conversation offers no \(strings.markAsRead) action (it offers: \(t.isEmpty ? "none" : t.prefix(24).joined(separator: ", ")))")
             }
         }
     }
@@ -372,13 +464,13 @@ extension UIRichActions {
     /// A draft already in the field is never touched.
     public func setTyping(_ chat: ChatTarget, on: Bool) throws {
         try serialized {
-            try openChat(chat)
-            let field = try ui.bodyField(timeout: 1.5)
+            try step("open the chat") { try openChat(chat) }
+            let field = try step("find the message field") { try ui.bodyField(timeout: 1.5) }
             let current = ui.value(field)
             if on {
-                if current.isEmpty { try ui.setValue(field, " ") }
+                if current.isEmpty { try step("set the message field") { try ui.setValue(field, " ") } }
             } else if current == " " {
-                try ui.setValue(field, "")
+                try step("clear the message field") { try ui.setValue(field, "") }
             }
         }
     }

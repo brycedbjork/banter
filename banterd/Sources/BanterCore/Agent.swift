@@ -259,6 +259,16 @@ public final class AgentService {
         }
     }
 
+    /// One log line per action: "reply: performed", or the error's kind and message, which name
+    /// the step that failed ("reply: internal: find the Reply action: …"). Error messages never
+    /// carry message text.
+    static func logLine(op: String, reply: JSON) -> String {
+        guard let err = reply["error"] else { return "\(op): performed" }
+        let kind = err["kind"]?.string ?? "internal"
+        guard let m = err["message"]?.string, !m.isEmpty else { return "\(op): \(kind)" }
+        return "\(op): \(kind): \(m)"
+    }
+
     /// Listens on the socket until the process ends.
     public func serve(socketPath: String) throws -> Never {
         let dir = (socketPath as NSString).deletingLastPathComponent
@@ -298,7 +308,7 @@ public final class AgentService {
                     reply = .object([("error", .object([("kind", .string("internal")), ("message", .string("\(error)"))]))])
                 }
                 if op != "capabilities" && op != "typing.status" && op != "ping" {
-                    log("\(op): \(reply["error"]?["kind"]?.string ?? "performed")")
+                    log(Self.logLine(op: op, reply: reply))
                 }
                 _ = UnixSocket.writeAll(c, Data((reply.serialized() + "\n").utf8))
             }

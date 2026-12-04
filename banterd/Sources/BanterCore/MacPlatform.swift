@@ -252,9 +252,20 @@ public final class AXMessagesUI: MessagesUI {
         return n
     }
 
+    /// AXError's name, so a log line says what Accessibility refused.
+    static func name(_ e: AXError) -> String {
+        let names: [Int32: String] = [
+            -25200: "failure", -25201: "illegalArgument", -25202: "invalidUIElement", -25203: "invalidUIElementObserver",
+            -25204: "cannotComplete", -25205: "attributeUnsupported", -25206: "actionUnsupported",
+            -25207: "notificationUnsupported", -25208: "notImplemented", -25211: "apiDisabled", -25212: "noValue",
+            -25213: "parameterizedAttributeUnsupported", -25214: "notEnoughPrecision",
+        ]
+        return "AXError \(names[e.rawValue] ?? "unknown") (\(e.rawValue))"
+    }
+
     public func perform(_ el: AXUIElement, action: String) throws {
         let r = AXUIElementPerformAction(el, action as CFString)
-        guard r == .success else { throw BanterError("internal", "Messages UI: action failed (\(r.rawValue))") }
+        guard r == .success else { throw BanterError("internal", "Messages UI: the action was refused: \(Self.name(r))") }
     }
 
     public func showMenu(_ el: AXUIElement) throws { try perform(el, action: kAXShowMenuAction) }
@@ -265,6 +276,46 @@ public final class AXMessagesUI: MessagesUI {
             return find(a) { identifier($0) == id && (role($0) == kAXMenuItemRole || role($0) == kAXButtonRole) }
         }
     }
+
+    func title(_ el: AXUIElement) -> String? { attr(el, kAXTitleAttribute) }
+
+    /// Open menus outside the menu bar: a bubble's context menu.
+    func openMenus() -> [AXUIElement] {
+        guard let a = try? app() else { return [] }
+        var out: [AXUIElement] = []
+        var queue = children(a)
+        var seen = 0
+        while !queue.isEmpty, seen < 4000 {
+            let el = queue.removeFirst()
+            seen += 1
+            let r = role(el)
+            if r == kAXMenuBarRole { continue }
+            if r == kAXMenuRole { out.append(el); continue }
+            queue.append(contentsOf: children(el))
+        }
+        return out
+    }
+
+    public func menuItem(titled titles: [String], timeout: TimeInterval) throws -> AXUIElement {
+        let want = Set(titles.map(ActionTitle.bare))
+        return try poll(timeout, "menu item \(titles.first ?? "")") {
+            for m in openMenus() {
+                if let it = find(m, limit: 400, { role($0) == kAXMenuItemRole && want.contains(ActionTitle.bare(title($0) ?? "")) }) { return it }
+            }
+            return nil
+        }
+    }
+
+    /// The reply view: a transcript Messages labels "Reply transcript" (ChatKit's
+    /// group.reply.collection), shown over the chat's own while replying.
+    func replyView() -> AXUIElement? {
+        if let t = transcript(reply: true) { return t }
+        guard let w = try? mainWindow() else { return nil }
+        let label = replyTranscriptLabel ?? "Reply transcript"
+        return find(w, limit: 400) { desc($0) == label }
+    }
+
+    public func replyViewIsOpen() -> Bool { replyView() != nil }
 
     public func tapbackButton(id: String, timeout: TimeInterval) throws -> AXUIElement {
         try poll(timeout, "tapback \(id)") {
@@ -302,7 +353,7 @@ public final class AXMessagesUI: MessagesUI {
 
     public func setValue(_ el: AXUIElement, _ s: String) throws {
         let r = AXUIElementSetAttributeValue(el, kAXValueAttribute as CFString, s as CFString)
-        guard r == .success else { throw BanterError("internal", "Messages UI: couldn't set the field (\(r.rawValue))") }
+        guard r == .success else { throw BanterError("internal", "Messages UI: couldn't set the field: \(Self.name(r))") }
     }
 
     public func pressReturn(in el: AXUIElement) throws {
@@ -329,7 +380,8 @@ public final class AXMessagesUI: MessagesUI {
     }
 
     public func cancelOverlays() {
-        if let t = transcript(reply: true) { _ = AXUIElementPerformAction(t, kAXCancelAction as CFString) }
+        for m in openMenus() { _ = AXUIElementPerformAction(m, kAXCancelAction as CFString) }
+        if let t = replyView() { _ = AXUIElementPerformAction(t, kAXCancelAction as CFString) }
     }
 
     public func transcriptShowsTyping() -> Bool? {

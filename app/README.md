@@ -1,6 +1,6 @@
 # banter (the app)
 
-![banter in Ponzu Light, a made-up conversation](docs/main-ponzu-light.png)
+![banter in Ponzu Light, a made-up conversation](docs/screenshots/main-ponzu-light.png)
 
 `banter` reads and answers your iMessages on Omarchy through a Mac you own. It starts `ssh -T -o BatchMode=yes <host> banterd serve` and speaks [protocol v1](../docs/protocol.md) over that pipe, keeps a local copy so it opens instantly and reads offline, and follows the Omarchy theme, language and window rounding live.
 
@@ -80,3 +80,12 @@ BANTER_COMMAND='["python3","tests/fake/fake-banterd","--state","/tmp/fake.json"]
 ```
 
 `tests/fake/fake-banterd` is a stand-in for `banterd serve` with made-up people and conversations; it also drops connections, expires cursors, corrupts attachments and changes capabilities on cue for the tests. Screenshots here come from it, never from real messages.
+
+## More screens
+
+Made up by the fake banterd, in Ponzu Light and Dark: [all of them](docs/screenshots).
+
+| | |
+|---|---|
+| ![Picking a message](docs/screenshots/actions-ponzu-dark.png) | ![Workstation locked](docs/screenshots/locked-ponzu-light.png) |
+| ![Can't reach workstation](docs/screenshots/offline-ponzu-dark.png) | ![Search](docs/screenshots/search-ponzu-light.png) |

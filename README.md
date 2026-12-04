@@ -11,7 +11,7 @@ The app starts `ssh -T <mac> banterd serve` and speaks newline-delimited JSON-RP
 
 ## Status
 
-Early. `banterd` reads, streams live updates, serves attachments and contact photos, sends through Messages' AppleScript, and drives tapbacks, threaded replies, edits, unsends, mark-as-read and typing through Messages' Accessibility UI ([banterd/README.md](banterd/README.md)). The app is in progress.
+Early. `banterd` reads, streams live updates, serves attachments and contact photos, sends through Messages' AppleScript, and drives tapbacks, threaded replies, edits, unsends, mark-as-read and typing through Messages' Accessibility UI ([banterd/README.md](banterd/README.md)). The Omarchy app is in [`app/`](app); it reads, sends text and photos, and shows the rich actions as waiting until banterd has Accessibility on the Mac.
 
 ## Requirements
 

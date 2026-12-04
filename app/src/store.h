@@ -62,6 +62,7 @@ public:
 
     // Lowercase with accents removed, the way search compares text.
     static QString normalize(const QString &text);
+    static QJsonObject withoutPluginPayloads(QJsonObject message);
     static QString messageText(const QJsonObject &message);
 
 signals:

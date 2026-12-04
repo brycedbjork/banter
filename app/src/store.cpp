@@ -20,6 +20,24 @@ QByteArray compact(const QJsonObject &object) {
 
 } // namespace
 
+QJsonObject Store::withoutPluginPayloads(QJsonObject message) {
+    // A link's preview travels as `.pluginPayloadAttachment` files that only
+    // Messages' own plugins read. Messages shows the link, not the files, so
+    // banter drops them and keeps the link's text.
+    const QJsonArray parts = message.value("parts").toArray();
+    QJsonArray kept;
+    for (const QJsonValue &part : parts) {
+        const QJsonObject p = part.toObject();
+        if (p.value("kind").toString() == "attachment"
+            && p.value("attachment").toObject().value("name").toString().endsWith(".pluginPayloadAttachment"))
+            continue;
+        kept.append(p);
+    }
+    if (kept.size() != parts.size())
+        message["parts"] = kept;
+    return message;
+}
+
 Store::Store(const QString &path, QObject *parent)
     : QObject(parent), m_path(path), m_name("banter-" + QUuid::createUuid().toString(QUuid::WithoutBraces)) {
     QDir().mkpath(QFileInfo(path).absolutePath());
@@ -85,7 +103,10 @@ void Store::reset() {
     emit outboxChanged();
 }
 
-void Store::upsertChat(const QJsonObject &chat) {
+void Store::upsertChat(const QJsonObject &incoming) {
+    QJsonObject chat = incoming;
+    if (chat.value("last_message").isObject())
+        chat["last_message"] = withoutPluginPayloads(chat.value("last_message").toObject());
     const QString guid = chat.value("chat").toString();
     if (guid.isEmpty())
         return;
@@ -160,7 +181,8 @@ QString Store::normalize(const QString &text) {
     return out.toCaseFolded();
 }
 
-bool Store::upsertMessage(const QJsonObject &message) {
+bool Store::upsertMessage(const QJsonObject &incoming) {
+    const QJsonObject message = withoutPluginPayloads(incoming);
     const QString guid = message.value("guid").toString();
     const QString chat = message.value("chat").toString();
     if (guid.isEmpty() || chat.isEmpty())

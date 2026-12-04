@@ -1443,7 +1443,8 @@ void Backend::fetchChunk(const QString &guid, const QString &variant, qint64 off
 
 // Notifications ---------------------------------------------------------------
 
-void Backend::notifyIncoming(const QJsonObject &message) {
+void Backend::notifyIncoming(const QJsonObject &incoming) {
+    const QJsonObject message = Store::withoutPluginPayloads(incoming);
     const QString chatGuid = message.value("chat").toString();
     if (m_windowActive && chatGuid == m_currentChat)
         return;

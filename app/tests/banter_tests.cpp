@@ -588,6 +588,25 @@ private slots:
         QCOMPARE(store.messageCount("c"), 2);
     }
 
+    void dropsLinkPreviewPayloads() {
+        // A link arrives with Messages' own preview files beside its text;
+        // banter keeps the link and drops the files, in the thread and the list.
+        QTemporaryDir dir;
+        Store store(dir.path() + "/banter.db");
+        const QJsonObject payload{{"guid", "p1"}, {"name", "6FD4E80C.pluginPayloadAttachment"}, {"mime", "application/octet-stream"}};
+        const QJsonObject photo{{"guid", "p2"}, {"name", "IMG_1.HEIC"}, {"mime", "image/heic"}};
+        const QJsonObject message{{"guid", "l"}, {"chat", "c"}, {"rowid", 1}, {"sent", "2026-12-01T10:00:00Z"},
+                                  {"parts", QJsonArray{QJsonObject{{"index", 0}, {"kind", "text"}, {"text", "https://example.com/"}},
+                                                       QJsonObject{{"index", 1}, {"kind", "attachment"}, {"attachment", payload}},
+                                                       QJsonObject{{"index", 2}, {"kind", "attachment"}, {"attachment", photo}}}}};
+        store.upsertMessage(message);
+        const QJsonArray parts = store.message("l").value("parts").toArray();
+        QCOMPARE(parts.size(), 2);
+        QCOMPARE(parts.at(1).toObject().value("attachment").toObject().value("name").toString(), QString("IMG_1.HEIC"));
+        store.upsertChat({{"chat", "c"}, {"last_message", message}});
+        QCOMPARE(store.chat("c").value("last_message").toObject().value("parts").toArray().size(), 2);
+    }
+
     void cacheKeepsOnlyVerifiedAttachments() {
         QTemporaryDir dir;
         Cache cache(dir.path(), 1024 * 1024);

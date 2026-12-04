@@ -16,8 +16,18 @@ Item {
     readonly property var kinds: ["love", "like", "dislike", "laugh", "emphasize", "question"]
     readonly property var glyphs: ["♥", "👍", "👎", "😂", "‼", "?"]
     readonly property bool fromMe: actions.fromMe === true
-    readonly property real anchorX: anchorItem ? anchorItem.mapToItem(menu, 0, 0).x : 0
-    readonly property real anchorY: anchorItem ? anchorItem.mapToItem(menu, 0, 0).y : 0
+    // mapToItem() alone is evaluated once: name the geometry it depends on so
+    // the menu follows the bubble when a thumbnail or photo above it loads.
+    readonly property point anchorPos: {
+        if (!anchorItem)
+            return Qt.point(0, 0)
+        const parentItem = anchorItem.parent
+        void (anchorItem.x + anchorItem.y + anchorItem.height + menu.width + menu.height
+              + (parentItem ? parentItem.x + parentItem.y + parentItem.height : 0))
+        return anchorItem.mapToItem(menu, 0, 0)
+    }
+    readonly property real anchorX: anchorPos.x
+    readonly property real anchorY: anchorPos.y
     readonly property real anchorW: anchorItem ? anchorItem.width : 0
     readonly property real anchorH: anchorItem ? anchorItem.height : 0
     readonly property bool reactOk: actions.react === "ok"

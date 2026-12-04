@@ -1,21 +1,22 @@
 import QtQuick
-import QtQuick.Shapes
 
 // A dashed outline: what's held or not sent yet, rather than delivered.
-Shape {
+// Painted on a Canvas rather than a Shape: a Shape's curve renderer could
+// leave its outline drawn, outside the thread's clip, after the row it
+// belonged to was sent and removed.
+Canvas {
     id: box
     property color strokeColor: theme.accent
-    preferredRendererType: Shape.CurveRenderer
-    ShapePath {
-        strokeColor: box.strokeColor
-        strokeWidth: 1
-        strokeStyle: ShapePath.DashLine
-        dashPattern: [3, 2]
-        fillColor: "transparent"
-        startX: 0.5; startY: 0.5
-        PathLine { x: box.width - 0.5; y: 0.5 }
-        PathLine { x: box.width - 0.5; y: box.height - 0.5 }
-        PathLine { x: 0.5; y: box.height - 0.5 }
-        PathLine { x: 0.5; y: 0.5 }
+    onStrokeColorChanged: requestPaint()
+    onWidthChanged: requestPaint()
+    onHeightChanged: requestPaint()
+    onVisibleChanged: if (visible) requestPaint()
+    onPaint: {
+        const ctx = getContext("2d")
+        ctx.reset()
+        ctx.strokeStyle = box.strokeColor
+        ctx.lineWidth = 1
+        ctx.setLineDash([3, 2])
+        ctx.strokeRect(0.5, 0.5, width - 1, height - 1)
     }
 }

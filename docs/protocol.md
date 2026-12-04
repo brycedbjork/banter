@@ -1,0 +1,157 @@
+# banter protocol, version 1
+
+The contract between `banter` (the app) and `banterd serve` (the Mac helper). Both sides code against this file; change it in the same pull request as the code that needs the change.
+
+## Transport
+
+The app starts `ssh -T -o BatchMode=yes -o ServerAliveInterval=15 <host> banterd serve` as an argv array and talks over its stdin and stdout. stderr is diagnostics only: the app logs it and never parses it.
+
+Each line is one JSON-RPC 2.0 object, UTF-8, ending in `\n`. No line may contain a raw newline; JSON escapes them. Lines may be large (an attachment chunk is at most 256 KiB of base64), so readers must not assume a short line.
+
+- Requests from the app carry an integer `id`. `banterd` answers each with `result` or `error`, in any order.
+- Events from `banterd` are notifications: `{"jsonrpc":"2.0","method":"message.added","params":{...}}`, with no `id`.
+- `banterd` exits when stdin closes. The app reconnects with backoff (1, 2, 4, 8, 16, 30 s, then every 30 s) and resumes with its last cursor.
+
+### Errors
+
+`error.code` is a JSON-RPC code; `error.data.kind` is the machine-readable reason:
+
+| kind | meaning |
+|---|---|
+| `bad_request` | params missing or malformed (code -32602) |
+| `not_found` | no such chat, message, attachment or contact |
+| `no_db_access` | chat.db can't be opened: sshd lacks Full Disk Access |
+| `agent_down` | `banterd agent` isn't running or its socket doesn't answer |
+| `unavailable` | the capability is off right now; `error.data.reason` is one of the capability states below |
+| `refused` | Messages' own rules forbid it (edit past 15 minutes or 5 edits, unsend past 2 minutes) |
+| `unconfirmed` | the action was performed but no matching row appeared before the deadline |
+| `internal` | a bug; `error.message` says what |
+
+## Identifiers
+
+- **chat**: the chat's `guid` from chat.db (for example `iMessage;-;+14155550142` or `iMessage;+;chat123…`). Stable across reconnects.
+- **message**: its `guid`. `part` is the index of a part within a message (text and attachments are parts), starting at 0.
+- **contact_id**: AddressBook's `ZUNIQUEID` for a person, or `handle:<id>` for a handle with no contact.
+- **cursor**: an opaque string from `banterd`. The app stores the latest one it has fully applied and passes it back to `subscribe`. If `db_id` in `hello` changes (a different Mac or a rebuilt database), the app drops its local copy and resyncs.
+
+Times are ISO 8601 UTC strings (`2026-12-04T22:16:03.120Z`). chat.db stores nanoseconds since 2001-01-01; `banterd` converts.
+
+## Objects
+
+```jsonc
+// Chat
+{
+  "chat": "iMessage;-;maya.okafor@icloud.com",
+  "service": "iMessage",            // iMessage | SMS | RCS
+  "is_group": false,
+  "name": "Maya Okafor",            // display name: group name, or the contact's name, or the formatted handle
+  "participants": [{ "handle": "maya.okafor@icloud.com", "contact_id": "ABC…", "name": "Maya Okafor", "photo_hash": "9f2c…" }],
+  "photo": { "kind": "group" | "contact" | "none", "hash": "…" },
+  "last_message": Message,          // newest non-reaction message, for the list preview
+  "unread": 0,
+  "last_read": "2026-12-04T22:16:03Z",
+  "pinned": false
+}
+
+// Message
+{
+  "guid": "…",
+  "chat": "…",
+  "rowid": 812345,
+  "from_me": true,
+  "sender": { "handle": "…", "contact_id": "…", "name": "…", "photo_hash": "…" },  // null when from_me
+  "service": "iMessage",
+  "sent": "…",
+  "delivered": "…" | null,
+  "read": "…" | null,               // our messages: when the peer read it; theirs: when we did
+  "parts": [
+    { "index": 0, "kind": "text", "text": "leaving at 6:30 tonight", "mentions": [], "links": [] },
+    { "index": 1, "kind": "attachment", "attachment": Attachment }
+  ],
+  "edits": [{ "part": 0, "text": "leaving at 6 tonight", "at": "…" }],   // older versions, oldest first
+  "unsent_parts": [1],
+  "reply_to": { "guid": "…", "part": 0 } | null,                         // thread_originator_guid
+  "thread_reply_count": 2,
+  "reactions": [{ "kind": "love", "emoji": null, "part": 0, "from_me": true, "sender": { … }, "at": "…" }],
+  "kind": "message" | "group_event" | "unsent_notice",
+  "group_event": null | { "type": "renamed" | "added" | "removed" | "left" | "photo_changed", "text": "Jonah named the conversation “Tahoe crew”" }
+}
+// reaction kinds: love, like, dislike, laugh, emphasize, question, emoji (with "emoji"), sticker
+
+// Attachment
+{ "guid": "…", "name": "IMG_4417.HEIC", "mime": "image/heic", "uti": "public.heic",
+  "size": 2412331, "width": 4032, "height": 3024, "duration": null,
+  "is_sticker": false, "is_voice": false, "available": true }   // available false: not downloaded to the Mac yet
+```
+
+Reaction rows (`associated_message_type` 2000–2007 and 3000–3007) are never sent as messages: `banterd` folds them into their target's `reactions`, and removes a reaction when its 300x row arrives.
+
+## Session
+
+### `hello`
+`{ "protocol": 1, "client": "banter/0.1.0" }` → `{ "server": "banterd/0.1.0", "macos": "26.7.3", "db_id": "…", "capabilities": Capabilities, "cursor": "…" }`
+
+A server whose protocol differs answers `bad_request` with `data.supported: [1]`.
+
+`Capabilities` maps each write method to `ok`, `locked`, `no_grant`, `messages_down`, `agent_down`, `unknown` or `not_built`:
+`{ "send.text": "ok", "send.file": "ok", "react": "not_built", "reply": "not_built", "edit": "not_built", "unsend": "not_built", "chat.markRead": "not_built", "typing.set": "not_built" }`
+
+### `subscribe`
+`{ "cursor": "…" | null }` → `{ "cursor": "…", "replayed": 37 }`
+
+Replays every change after `cursor` as ordinary events, then streams live ones. With `null`, it starts from now: the app pages history with `chats.list` and `messages.page` instead. A cursor too old to replay answers `error.data.kind = "cursor_expired"`; the app then resyncs from `chats.list`.
+
+## Reads
+
+### `chats.list`
+`{ "limit": 50, "before": "<ISO time>" | null }` → `{ "chats": [Chat], "more": true }`, newest activity first.
+
+### `messages.page`
+`{ "chat": "…", "before_rowid": 812345 | null, "limit": 50 }` → `{ "messages": [Message], "more": true }`, oldest first within the page.
+
+### `messages.search`
+`{ "query": "sauna", "chat": "…" | null, "limit": 50 }` → `{ "messages": [Message] }`, newest first. Matches decoded text, case- and accent-insensitive.
+
+### `attachment.get`
+`{ "guid": "…", "variant": "original" | "jpeg" | "thumb", "offset": 0 }` → `{ "size": 2412331, "sha256": "…", "mime": "image/jpeg", "offset": 0, "data": "<base64, ≤256 KiB>", "done": false }`
+
+The app calls again with the next offset until `done`. `jpeg` converts HEIC and other images; `thumb` is a JPEG at most 640 px on its long side. `sha256` is of the whole variant, so the app checks it before caching.
+
+### `contact.photo`
+`{ "contact_id": "…" | null, "chat": "…" | null, "size": "thumb" | "full", "known_hash": "…" | null }` → `{ "status": "ok", "hash": "…", "mime": "image/jpeg", "data": "<base64>" }` or `{ "status": "unchanged" }` or `{ "status": "none" }`
+
+With `chat`, returns the group photo. The app draws initials on `none`.
+
+## Writes
+
+Every write carries a `client_id` (a UUID the app makes) so a retry after a dropped connection doesn't send twice: `banterd` remembers client ids for a day and answers a repeat with the first result.
+
+`serve` notes the newest ROWID, forwards the write to `banterd agent` over its Unix socket, and answers once it sees the matching row in chat.db, or `unconfirmed` at the deadline. The result is `{ "state": "confirmed", "message": Message }`.
+
+| method | params | waits for | deadline |
+|---|---|---|---|
+| `send.text` | `{ chat, text, client_id }` | a from-me row in that chat with that text | 15 s |
+| `send.file` | `{ chat, name, size, sha256, client_id }`, then `send.file.chunk { client_id, offset, data }` until done | a from-me row with an attachment of that name and size, transfer finished | 60 s |
+| `react` | `{ chat, guid, part, kind, emoji?, remove?, client_id }` | a from-me row with `associated_message_guid` `p:<part>/<guid>` | 10 s |
+| `reply` | `{ chat, guid, part, text, client_id }` | a from-me row with `thread_originator_guid` = guid | 15 s |
+| `edit` | `{ guid, part, text, client_id }` | a newer `date_edited` for that message | 10 s |
+| `unsend` | `{ guid, part, client_id }` | the part listed as retracted in `message_summary_info` | 10 s |
+| `chat.markRead` | `{ chat, client_id }` | the chat's incoming rows read | 10 s |
+| `typing.set` | `{ chat, on }` | nothing; answers `best_effort` | — |
+
+Outgoing files are staged in `~/Library/Application Support/banterd/outbox` and deleted once confirmed, or after a day.
+
+## Events
+
+| method | params |
+|---|---|
+| `message.added` | `{ chat, message, cursor }` |
+| `message.changed` | `{ chat, guid, what: "receipt" \| "edit" \| "unsend" \| "reactions" \| "attachment", message, cursor }` |
+| `chat.changed` | `{ chat: Chat, cursor }` |
+| `contacts.changed` | `{ contacts: [{ contact_id, name, handles, photo_hash }] }` |
+| `typing` | `{ chat, active }`, expiring after 60 s |
+| `capabilities.changed` | `{ capabilities: Capabilities }` |
+
+## MCP
+
+`banterd mcp` speaks MCP over stdio on the same core, for agents through Executor. Its tools are read-mostly: `list_chats`, `read_chat`, `search_messages`, `get_attachment`, `find_contact`, `check_access`, and `send_message` (text, and files by path on the Mac). Executor gates `send_message` behind approval. It never exposes rich actions until those are built and tested for the app.

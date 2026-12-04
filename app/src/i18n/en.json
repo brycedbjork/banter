@@ -238,5 +238,7 @@
   "SETUP": "SETUP",
   "Tapbacks, replies, edits, unsends and mark-as-read need Accessibility on %1.": "Tapbacks, replies, edits, unsends and mark-as-read need Accessibility on %1.",
   "Turn on banterd in System Settings › Privacy & Security › Accessibility there. Reading and plain messages work now.": "Turn on banterd in System Settings › Privacy & Security › Accessibility there. Reading and plain messages work now.",
-  "needs Accessibility": "needs Accessibility"
+  "needs Accessibility": "needs Accessibility",
+  "screen locked": "screen locked",
+  "%1 is locked. banterd still sends, and banter shows each as sent only once it's in Messages.": "%1 is locked. banterd still sends, and banter shows each as sent only once it's in Messages."
 }

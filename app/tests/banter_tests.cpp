@@ -875,6 +875,24 @@ private slots:
         QVERIFY(!actions.value("canEdit").toBool());
     }
 
+    void firstRunCountsLockedSendsAsWorking() {
+        // While the Mac is locked banterd reports sends `unknown` and still
+        // sends them; the checklist shouldn't wait on them.
+        FakeMac mac;
+        Backend backend(mac.config({"--caps", R"({"send.text":"unknown","send.file":"unknown","react":"locked","chat.markRead":"locked"})"}));
+        backend.notifier()->setEnabled(false);
+        backend.start();
+        QVERIFY(waitLive(backend));
+        auto check = [&](const QString &title) {
+            for (const QVariant &c : backend.checks())
+                if (c.toMap().value("title").toString() == title)
+                    return c.toMap();
+            return QVariantMap();
+        };
+        QTRY_COMPARE(check("Send through Messages").value("state").toString(), QString("done"));
+        QCOMPARE(check("Tapbacks, replies, edits, read").value("state").toString(), QString("waiting"));
+    }
+
     void explainsAMissingGrantWithoutHolding() {
         // Rich actions need Accessibility on the Mac. Until someone turns it
         // on there, banter says so rather than holding them forever.

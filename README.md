@@ -11,12 +11,12 @@ The app starts `ssh -T <mac> banterd serve` and speaks newline-delimited JSON-RP
 
 ## Status
 
-Early. Reading, live updates, attachments, contact photos and plain sends are the first milestone. Tapbacks, threaded replies, edits, unsends, mark-as-read and typing need either Messages' Accessibility UI or a private-API helper in a dedicated macOS VM; that route isn't settled yet.
+Early. `banterd` reads, streams live updates, serves attachments and contact photos, sends through Messages' AppleScript, and drives tapbacks, threaded replies, edits, unsends, mark-as-read and typing through Messages' Accessibility UI ([banterd/README.md](banterd/README.md)). The app is in progress.
 
 ## Requirements
 
 - A Mac on macOS 26 signed in to Messages, reachable over SSH (Tailscale works well), with **Full Disk Access** for `sshd` (System Settings › Privacy & Security › Full Disk Access › `sshd-keygen-wrapper`) so `banterd serve` can read `~/Library/Messages/chat.db`.
-- For sending: `banterd agent` running as a LaunchAgent in your login session, allowed to control Messages (Automation).
+- For sending and rich actions: `banterd agent` running as a LaunchAgent in your login session, allowed to control Messages (Automation) and granted Accessibility. [banterd/README.md](banterd/README.md) has the steps.
 - Linux with Qt 6 for the app. Omarchy has everything it needs.
 
 ## License

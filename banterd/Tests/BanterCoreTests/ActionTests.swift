@@ -1,0 +1,196 @@
+import XCTest
+@testable import BanterCore
+
+/// A Messages window in memory: bubbles with actions, a tapback picker, a composer.
+final class FakeUI: MessagesUI {
+    final class El {
+        var name: String
+        var actions: [String] = []
+        var selected = false
+        var value = ""
+        init(_ n: String) { name = n }
+    }
+    typealias Element = El
+
+    var log: [String] = []
+    var cells: [String: El] = [:]      // "p:part/guid" → bubble
+    var current: El?
+    var openChat: String?
+    var drafts: [String: El] = [:]     // chat → composer
+    var replyField = El("reply")
+    var tapbacks: [String: El] = [:]
+    var typing = false
+    var convActions = ["Name:Mark as Read\nTarget:0x0"]
+
+    func bubble(_ guid: String, part: Int = 0, actions: [String]) -> El {
+        let e = El("bubble \(guid)")
+        e.actions = actions
+        cells["p:\(part)/\(guid)"] = e
+        return e
+    }
+
+    func open(_ link: MessagesLink) throws {
+        log.append("open \(link.url)")
+        switch link {
+        case .message(let guid, let part): current = cells["p:\(part)/\(guid)"]
+        case .chat(let t): openChat = t.guid; if drafts[t.guid] == nil { drafts[t.guid] = El("composer") }
+        }
+    }
+    func selectedMessageCell(timeout: TimeInterval) throws -> El {
+        guard let c = current else { throw BanterError("internal", "no bubble") }
+        return c
+    }
+    func actionNames(_ el: El) -> [String] { el.actions }
+    func perform(_ el: El, action: String) throws {
+        log.append("perform \(action.split(separator: "\n").first ?? "")")
+        if action.hasPrefix("Name:Reply") || action.hasPrefix("Name:Edit") { replyField.value = "" ; focused = replyField }
+    }
+    var focused: El?
+    func showMenu(_ el: El) throws { log.append("menu") }
+    func menuItem(identifier: String, timeout: TimeInterval) throws -> El {
+        guard identifier == "edit" else { throw BanterError("internal", "no item") }
+        return El("menu edit")
+    }
+    func tapbackButton(id: String, timeout: TimeInterval) throws -> El {
+        if let b = tapbacks[id] { return b }
+        let b = El(id); tapbacks[id] = b; return b
+    }
+    func isSelected(_ el: El) -> Bool { el.selected }
+    func press(_ el: El) throws {
+        log.append("press \(el.name)")
+        if tapbacks.values.contains(where: { $0 === el }) { el.selected.toggle() }
+        if el.name == "menu edit" { focused = replyField }
+    }
+    func bodyField(timeout: TimeInterval) throws -> El {
+        guard let c = openChat, let d = drafts[c] else { throw BanterError("internal", "no composer") }
+        return d
+    }
+    func focusedTextField(timeout: TimeInterval) throws -> El {
+        guard let f = focused else { throw BanterError("internal", "nothing focused") }
+        return f
+    }
+    func value(_ el: El) -> String { el.value }
+    func setValue(_ el: El, _ s: String) throws { log.append("set \(el.name)=\(s)"); el.value = s }
+    func pressReturn(in el: El) throws { log.append("return \(el.name)") }
+    func selectedConversationActions() throws -> [String] { convActions }
+    func performOnSelectedConversation(action: String) throws { log.append("conv \(action.split(separator: "\n").first ?? "")") }
+    func cancelOverlays() {}
+    func transcriptShowsTyping() -> Bool? { typing }
+    func selectedChatTitle() -> String? { openChat }
+    func sleep(_ seconds: TimeInterval) {}
+}
+
+final class ActionTests: XCTestCase {
+    let chat = ChatTarget(guid: "any;-;+14155550101", identifier: "+14155550101", isGroup: false, service: "iMessage", handles: ["+14155550101"])
+    let group = ChatTarget(guid: "any;+;chat9", identifier: "chat9", isGroup: true, service: "iMessage", handles: ["+14155550101", "+14155550103"])
+
+    func testCapabilitiesAreHonest() {
+        let ok = SessionState(onConsole: true, screenLocked: false, messagesRunning: true, accessibilityTrusted: true, automation: .granted)
+        XCTAssertEqual(Capability.compute(ok, richBuilt: true), Capability.all("ok"))
+        XCTAssertEqual(Capability.compute(ok, richBuilt: false)["react"], "not_built")
+        XCTAssertEqual(Capability.compute(ok, richBuilt: false)["send.text"], "ok")
+        var s = ok; s.screenLocked = true
+        XCTAssertEqual(Capability.compute(s, richBuilt: true)["react"], "locked")
+        XCTAssertEqual(Capability.compute(s, richBuilt: true)["send.text"], "unknown") // Q6: untested while locked
+        s = ok; s.onConsole = false
+        XCTAssertEqual(Capability.compute(s, richBuilt: true)["typing.set"], "locked")
+        s = ok; s.accessibilityTrusted = false
+        XCTAssertEqual(Capability.compute(s, richBuilt: true)["edit"], "no_grant")
+        XCTAssertEqual(Capability.compute(s, richBuilt: true)["send.file"], "ok")
+        s = ok; s.automation = .notDetermined
+        XCTAssertEqual(Capability.compute(s, richBuilt: true)["send.text"], "no_grant")
+        s = ok; s.messagesRunning = false; s.automation = .messagesNotRunning
+        XCTAssertEqual(Capability.compute(s, richBuilt: true)["send.text"], "messages_down")
+        XCTAssertEqual(Capability.compute(s, richBuilt: true)["unsend"], "messages_down")
+    }
+
+    func testLinksAndScriptIDs() {
+        // Same shape as Beeper's deep links (scheme and path, no host).
+        XCTAssertEqual(MessagesLink.message(guid: "ABC-1", part: 2).url, "imessage:open?message-guid=p:2/ABC-1")
+        XCTAssertEqual(MessagesLink.chat(group).url, "imessage:open?groupid=chat9")
+        XCTAssertEqual(MessagesLink.chat(chat).url, "imessage:open?address=+14155550101")
+        XCTAssertEqual(chat.appleScriptIDs.prefix(2), ["any;-;+14155550101", "iMessage;-;+14155550101"])
+        XCTAssertTrue(group.appleScriptIDs.contains("iMessage;+;chat9"))
+        XCTAssertEqual(ChatTarget(json: chat.json), chat)
+    }
+
+    func testReactUsesTheBubblesOwnTapbackAction() throws {
+        let ui = FakeUI()
+        _ = ui.bubble("G1", actions: ["Name:React\nTarget:0x0", "Name:Heart\nTarget:0x0"])
+        let a = UIRichActions(ui: ui)
+        try a.react(chat, guid: "G1", part: 0, kind: "love", emoji: nil, remove: false)
+        XCTAssertEqual(ui.log.filter { $0.hasPrefix("perform") }, ["perform Name:Heart"])
+        XCTAssertTrue(ui.log.contains("open imessage:open?message-guid=p:0/G1"))
+    }
+
+    func testReactThroughPickerAndRemove() throws {
+        let ui = FakeUI()
+        _ = ui.bubble("G2", part: 1, actions: ["Name:React\nTarget:0x0"])
+        let a = UIRichActions(ui: ui)
+        try a.react(chat, guid: "G2", part: 1, kind: "laugh", emoji: nil, remove: false)
+        XCTAssertEqual(ui.tapbacks["ha"]?.selected, true)
+        try a.react(chat, guid: "G2", part: 1, kind: "laugh", emoji: nil, remove: true)
+        XCTAssertEqual(ui.tapbacks["ha"]?.selected, false)
+        // Already in the asked state: nothing pressed.
+        let presses = ui.log.filter { $0.hasPrefix("press") }.count
+        try a.react(chat, guid: "G2", part: 1, kind: "laugh", emoji: nil, remove: true)
+        XCTAssertEqual(ui.log.filter { $0.hasPrefix("press") }.count, presses)
+        XCTAssertThrowsError(try a.react(chat, guid: "G2", part: 1, kind: "emoji", emoji: "🦊", remove: false)) { e in
+            XCTAssertEqual((e as? BanterError)?.reason, "not_built")
+        }
+        XCTAssertThrowsError(try a.react(chat, guid: "missing", part: 0, kind: "love", emoji: nil, remove: false))
+    }
+
+    func testReplyAndEditKeepTheDraft() throws {
+        let ui = FakeUI()
+        _ = ui.bubble("G3", actions: ["Name:Reply\nTarget:0x0"])
+        try ui.open(.chat(chat))
+        ui.drafts[chat.guid]?.value = "half-written thought"
+        let a = UIRichActions(ui: ui)
+        try a.reply(chat, guid: "G3", part: 0, text: "threaded answer")
+        XCTAssertTrue(ui.log.contains("set reply=threaded answer"))
+        XCTAssertTrue(ui.log.contains("return reply"))
+        XCTAssertEqual(ui.drafts[chat.guid]?.value, "half-written thought")
+
+        _ = ui.bubble("G4", actions: [])
+        try a.edit(chat, guid: "G4", part: 0, text: "fixed typo")
+        XCTAssertTrue(ui.log.contains("menu"))
+        XCTAssertTrue(ui.log.contains("set reply=fixed typo"))
+        XCTAssertEqual(ui.drafts[chat.guid]?.value, "half-written thought")
+    }
+
+    func testUnsendNeedsMessagesToOfferIt() throws {
+        let ui = FakeUI()
+        _ = ui.bubble("G5", actions: ["Name:Undo Send\nTarget:0x0"])
+        _ = ui.bubble("G6", actions: ["Name:Reply\nTarget:0x0"])
+        let a = UIRichActions(ui: ui)
+        try a.unsend(chat, guid: "G5", part: 0)
+        XCTAssertTrue(ui.log.contains("perform Name:Undo Send"))
+        XCTAssertThrowsError(try a.unsend(chat, guid: "G6", part: 0)) { e in XCTAssertEqual((e as? BanterError)?.kind, "refused") }
+    }
+
+    func testMarkReadAndTypingNeverClobberADraft() throws {
+        let ui = FakeUI()
+        let a = UIRichActions(ui: ui)
+        try a.markRead(chat)
+        XCTAssertTrue(ui.log.contains("conv Name:Mark as Read"))
+        ui.convActions = ["Name:Mark as Unread\nTarget:0x0"]
+        try a.markRead(chat) // already read: no action
+        XCTAssertEqual(ui.log.filter { $0.hasPrefix("conv") }.count, 1)
+
+        try a.setTyping(chat, on: true)
+        XCTAssertEqual(ui.drafts[chat.guid]?.value, " ")
+        try a.setTyping(chat, on: false)
+        XCTAssertEqual(ui.drafts[chat.guid]?.value, "")
+        ui.drafts[chat.guid]?.value = "my own words"
+        try a.setTyping(chat, on: true)
+        try a.setTyping(chat, on: false)
+        XCTAssertEqual(ui.drafts[chat.guid]?.value, "my own words")
+
+        ui.typing = true
+        XCTAssertEqual(a.typingStatus()?.chat, chat.guid)
+        XCTAssertEqual(a.typingStatus()?.active, true)
+        ui.openChat = "someone else"
+        XCTAssertEqual(a.typingStatus()?.active, false)
+    }
+}

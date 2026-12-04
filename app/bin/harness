@@ -1,0 +1,15 @@
+#!/bin/bash
+# Builds the app and saves screenshots of every scenario, in Ponzu Light and
+# Ponzu Dark, to screenshots/. The content is made up by tests/fake/fake-banterd.
+set -euo pipefail
+
+root="$(cd "$(dirname "$0")/.." && pwd)"
+"$root/bin/build" >/dev/null
+out="${OUT:-$root/screenshots}"
+scenarios="${SCENARIOS:-main narrow actions locked grant offline firstrun search keys quickreply}"
+themes="${THEMES:-ponzu-light ponzu-dark}"
+for theme in $themes; do
+  for scenario in $scenarios; do
+    QT_QPA_PLATFORM=offscreen "$root/build/banter_harness" --scenario "$scenario" --theme "$theme" --out "$out"
+  done
+done

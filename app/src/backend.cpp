@@ -1,0 +1,1706 @@
+#include "backend.h"
+
+#include <QClipboard>
+#include <QCoreApplication>
+#include <QDesktopServices>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QGuiApplication>
+#include <QImage>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QLocale>
+#include <QMimeData>
+#include <QRegularExpression>
+#include <QUrl>
+#include <QUuid>
+#include <algorithm>
+
+#include "cache.h"
+#include "portalpicker.h"
+#include "rowsmodel.h"
+#include "store.h"
+
+namespace {
+
+QDateTime parseTime(const QString &iso) {
+    if (iso.isEmpty())
+        return {};
+    QDateTime time = QDateTime::fromString(iso, Qt::ISODateWithMs);
+    if (!time.isValid())
+        time = QDateTime::fromString(iso, Qt::ISODate);
+    return time.toLocalTime();
+}
+
+QString shortTime(const QDateTime &time) {
+    // Qt's English short format puts a narrow no-break space before AM/PM;
+    // JetBrains Mono draws it fine, but a plain space matches the rest.
+    return QLocale().toString(time.time(), QLocale::ShortFormat).replace(QChar(0x202F), ' ');
+}
+
+QString firstName(const QString &name) {
+    static const QRegularExpression letters("\\p{L}");
+    if (!letters.match(name).hasMatch())
+        return name;
+    return name.section(' ', 0, 0);
+}
+
+QString durationText(double seconds) {
+    const int s = int(seconds + .5);
+    return QString("%1:%2").arg(s / 60).arg(s % 60, 2, 10, QChar('0'));
+}
+
+const QStringList WriteMethods{"send.text", "send.file", "react", "reply", "edit", "unsend", "chat.markRead"};
+
+int deadlineSeconds(const QString &method) {
+    if (method == "send.file")
+        return 60;
+    if (method == "send.text" || method == "reply")
+        return 15;
+    return 10;
+}
+
+QString reactionGlyph(const QString &kind, const QString &emoji) {
+    static const QHash<QString, QString> glyphs{{"love", "♥"},      {"like", "👍"},     {"dislike", "👎"},
+                                                {"laugh", "😂"},     {"emphasize", "‼"}, {"question", "?"},
+                                                {"sticker", "▣"}};
+    if (kind == "emoji" && !emoji.isEmpty())
+        return emoji;
+    return glyphs.value(kind, "•");
+}
+
+} // namespace
+
+Backend::Backend(const Config &config, QObject *parent)
+    : QObject(parent), m_config(config) {
+    m_store = new Store(config.dataDirectory + "/banter.db", this);
+    m_cache = new Cache(config.cacheDirectory, config.cacheCapBytes, this);
+    m_connection = new Connection(config.argv(), this);
+    m_notifier = new Notifier(this);
+    m_chatModel = new RowsModel({"key", "guid", "name", "preview", "sms", "time", "unread", "photo1", "photo2",
+                                 "glyph", "typing", "pinned", "isGroup", "service"},
+                                this);
+    m_threadModel = new RowsModel({"key", "type", "guid", "part", "fromMe", "text", "sender", "time", "sms",
+                                   "attachments", "reactions", "held", "edited", "editedWas", "replyQuote",
+                                   "threadReplies", "receipt", "clientId", "sendState", "error", "rowid", "gapBefore"},
+                                  this);
+
+    m_rebuild.setSingleShot(true);
+    m_rebuild.setInterval(10);
+    connect(&m_rebuild, &QTimer::timeout, this, [this] {
+        rebuildChats();
+        rebuildThread();
+        rebuildCurrentInfo();
+    });
+    connect(m_store, &Store::chatsChanged, this, &Backend::scheduleRebuild);
+    connect(m_store, &Store::messagesChanged, this, [this](const QString &chat) {
+        if (chat.isEmpty() || chat == m_currentChat)
+            scheduleRebuild();
+    });
+    connect(m_store, &Store::outboxChanged, this, [this] {
+        scheduleRebuild();
+        emit outboxChanged();
+    });
+
+    connect(m_connection, &Connection::opened, this, &Backend::onOpened);
+    connect(m_connection, &Connection::notification, this, &Backend::onNotification);
+    connect(m_connection, &Connection::stateChanged, this, [this] {
+        if (!m_connection->isOpen())
+            setLive(false);
+        emit connectionChanged();
+        emit retryInChanged();
+        emit setupChanged();
+    });
+    connect(m_connection, &Connection::lastErrorChanged, this, &Backend::connectionChanged);
+    connect(m_notifier, &Notifier::actionInvoked, this, &Backend::onNotificationAction);
+
+    // A one-second pulse: the retry countdown, typing expiry, and the edit and
+    // unsend windows counting down in the actions menu.
+    m_ticker.setInterval(1000);
+    connect(&m_ticker, &QTimer::timeout, this, [this] {
+        ++m_tick;
+        emit tickChanged();
+        if (m_connection->state() == Connection::Waiting)
+            emit retryInChanged();
+        bool expired = false;
+        const QDateTime current = QDateTime::currentDateTimeUtc();
+        for (auto it = m_typing.begin(); it != m_typing.end();) {
+            if (it.value() < current) {
+                it = m_typing.erase(it);
+                expired = true;
+            } else {
+                ++it;
+            }
+        }
+        if (expired) {
+            emit typingChanged();
+            scheduleRebuild();
+        }
+    });
+    m_ticker.start();
+
+    const QJsonObject saved = QJsonDocument::fromJson(m_store->meta("capabilities").toUtf8()).object();
+    m_capabilities = saved.toVariantMap();
+    rebuildChats();
+}
+
+Backend::~Backend() {
+    m_connection->stop();
+}
+
+void Backend::start() {
+    m_connection->start();
+}
+
+QObject *Backend::chats() const { return m_chatModel; }
+QObject *Backend::thread() const { return m_threadModel; }
+
+QDateTime Backend::now() {
+    static const QDateTime fixed = qEnvironmentVariableIsEmpty("BANTER_NOW")
+        ? QDateTime()
+        : QDateTime::fromString(qEnvironmentVariable("BANTER_NOW"), Qt::ISODate);
+    return fixed.isValid() ? fixed : QDateTime::currentDateTimeUtc();
+}
+
+// Connection ----------------------------------------------------------------
+
+QString Backend::connectionState() const {
+    if (m_live)
+        return "live";
+    switch (m_connection->state()) {
+    case Connection::Connecting:
+    case Connection::Open:
+        return "connecting";
+    default:
+        return "offline";
+    }
+}
+
+QString Backend::lastError() const {
+    return m_connection->lastError();
+}
+
+QString Backend::lastSynced() const {
+    const QDateTime time = parseTime(m_store->meta("synced"));
+    return time.isValid() ? shortTime(time) : QString();
+}
+
+bool Backend::locked() const {
+    for (auto it = m_capabilities.begin(); it != m_capabilities.end(); ++it)
+        if (it.value().toString() == "locked")
+            return true;
+    return false;
+}
+
+void Backend::retryNow() {
+    m_connection->retryNow();
+}
+
+void Backend::setLive(bool live) {
+    if (live == m_live)
+        return;
+    m_live = live;
+    if (!live)
+        m_inFlight.clear();
+    emit connectionChanged();
+    emit capabilitiesChanged();
+    emit setupChanged();
+}
+
+void Backend::onOpened(const QJsonObject &hello) {
+    m_everOpened = true;
+    m_setupError.clear();
+    const QString dbId = hello.value("db_id").toString();
+    const QString known = m_store->meta("db_id");
+    if (!known.isEmpty() && known != dbId) {
+        // A different Mac, or a rebuilt chat.db: the guids and cursor here no
+        // longer mean anything.
+        m_store->reset();
+        m_matched.clear();
+        m_moreBefore.clear();
+    }
+    m_store->setMeta("db_id", dbId);
+    m_store->setMeta("server", hello.value("server").toString());
+    m_store->setMeta("macos", hello.value("macos").toString());
+    setCapabilities(hello.value("capabilities").toObject());
+    subscribe();
+    emit setupChanged();
+}
+
+void Backend::subscribe() {
+    m_subscribing = true;
+    const QString cursor = m_store->meta("cursor");
+    const QString before = cursor;
+    m_connection->request("subscribe", {{"cursor", cursor.isEmpty() ? QJsonValue() : QJsonValue(cursor)}},
+                          [this, before](const QJsonValue &result, const RpcError &error) {
+                              if (error.kind == "disconnected")
+                                  return;
+                              if (error.kind == "cursor_expired") {
+                                  // Too far behind to replay: start from now and
+                                  // take the chat list and open thread fresh.
+                                  m_store->setMeta("cursor", {});
+                                  subscribe();
+                                  return;
+                              }
+                              m_subscribing = false;
+                              if (error.isNull()) {
+                                  const QString cursor = result.toObject().value("cursor").toString();
+                                  // Replayed events carried their own cursors; only
+                                  // take the answer's when it moves us on.
+                                  if (!cursor.isEmpty() && m_store->meta("cursor") == before)
+                                      m_store->setMeta("cursor", cursor);
+                              } else {
+                                  setNotice(tr("Couldn't subscribe to changes: %1").arg(error.message));
+                              }
+                              refreshChats();
+                          });
+}
+
+void Backend::refreshChats(bool) {
+    m_connection->request("chats.list", {{"limit", 100}, {"before", QJsonValue()}},
+                          [this](const QJsonValue &result, const RpcError &error) {
+                              if (error.kind == "disconnected")
+                                  return;
+                              if (!error.isNull()) {
+                                  m_setupError = error.kind;
+                                  emit setupChanged();
+                                  setLive(true);
+                                  return;
+                              }
+                              const QJsonObject object = result.toObject();
+                              const QJsonArray chats = object.value("chats").toArray();
+                              for (const auto &chat : chats)
+                                  m_store->upsertChat(chat.toObject());
+                              m_chatsKnown = int(chats.size());
+                              m_chatsMore = object.value("more").toBool();
+                              m_store->setMeta("synced", now().toString(Qt::ISODate));
+                              setLive(true);
+                              if (!m_currentChat.isEmpty())
+                                  loadPage(m_currentChat, -1);
+                              emit setupChanged();
+                              emit synced();
+                              pump();
+                          });
+}
+
+void Backend::loadPage(const QString &chat, qint64 beforeRowid) {
+    m_connection->request("messages.page",
+                          {{"chat", chat},
+                           {"before_rowid", beforeRowid < 0 ? QJsonValue() : QJsonValue(beforeRowid)},
+                           {"limit", 50}},
+                          [this, chat](const QJsonValue &result, const RpcError &error) {
+                              if (!error.isNull())
+                                  return;
+                              const QJsonObject object = result.toObject();
+                              for (const auto &message : object.value("messages").toArray())
+                                  m_store->upsertMessage(message.toObject());
+                              m_moreBefore[chat] = object.value("more").toBool();
+                              emit threadChanged();
+                          });
+}
+
+void Backend::applyCursor(const QJsonObject &params) {
+    const QString cursor = params.value("cursor").toString();
+    if (!cursor.isEmpty())
+        m_store->setMeta("cursor", cursor);
+}
+
+void Backend::onNotification(const QString &method, const QJsonObject &params) {
+    if (method == "message.added" || method == "message.changed") {
+        const QJsonObject message = params.value("message").toObject();
+        const QString chatGuid = message.value("chat").toString(params.value("chat").toString());
+        const bool isNew = m_store->upsertMessage(message);
+        const bool fromMe = message.value("from_me").toBool();
+        QJsonObject chat = m_store->chat(chatGuid);
+        const QJsonObject last = chat.value("last_message").toObject();
+        const bool newest = message.value("sent").toString() >= last.value("sent").toString()
+            || last.value("guid").toString() == message.value("guid").toString();
+        if (!chat.isEmpty() && newest && message.value("kind").toString("message") != "group_event") {
+            chat["last_message"] = message;
+            if (method == "message.added" && isNew && !fromMe && !(chatGuid == m_currentChat && m_windowActive))
+                chat["unread"] = chat.value("unread").toInt() + 1;
+            m_store->upsertChat(chat);
+        }
+        if (method == "message.added") {
+            if (!fromMe && m_typing.remove(chatGuid)) {
+                emit typingChanged();
+            }
+            if (fromMe) {
+                // The Mac's row for a send still in flight: hide the pending
+                // copy now rather than showing the message twice until the
+                // write's answer lands.
+                const QString text = Store::messageText(message);
+                for (const OutboxItem &item : m_store->outbox(chatGuid))
+                    if (item.state == "sending" && item.params.value("text").toString() == text)
+                        m_matched.insert(item.clientId);
+            }
+            if (isNew && !fromMe) {
+                if (!m_subscribing)
+                    notifyIncoming(message);
+                emit messageArrived(chatGuid, message.value("guid").toString());
+                if (chatGuid == m_currentChat && m_windowActive && capability("chat.markRead") == "ok")
+                    markRead(chatGuid);
+            }
+        }
+        applyCursor(params);
+    } else if (method == "chat.changed") {
+        m_store->upsertChat(params.value("chat").toObject());
+        applyCursor(params);
+    } else if (method == "contacts.changed") {
+        refreshChats();
+    } else if (method == "typing") {
+        const QString chat = params.value("chat").toString();
+        if (params.value("active").toBool())
+            m_typing[chat] = QDateTime::currentDateTimeUtc().addSecs(60);
+        else
+            m_typing.remove(chat);
+        emit typingChanged();
+        scheduleRebuild();
+    } else if (method == "capabilities.changed") {
+        setCapabilities(params.value("capabilities").toObject());
+    }
+}
+
+void Backend::setCapabilities(const QJsonObject &capabilities) {
+    m_capabilities = capabilities.toVariantMap();
+    m_store->setMeta("capabilities", QString::fromUtf8(QJsonDocument(capabilities).toJson(QJsonDocument::Compact)));
+    emit capabilitiesChanged();
+    emit setupChanged();
+    pump();
+}
+
+QString Backend::capability(const QString &method) const {
+    if (!m_live)
+        return "offline";
+    const QString state = m_capabilities.value(method).toString();
+    return state.isEmpty() ? "not_built" : state;
+}
+
+bool Backend::refuses(const QString &method) const {
+    // Neither comes back by itself: a missing grant waits on someone at the
+    // Mac, so holding the action here would only pretend it will go.
+    const QString state = capability(method);
+    return state == "not_built" || state == "no_grant";
+}
+
+bool Backend::needsAccessibility() const {
+    return capability("react") == "no_grant";
+}
+
+QString Backend::explainCapability(const QString &method) const {
+    const QString state = capability(method);
+    if (state == "ok")
+        return {};
+    if (state == "offline")
+        return tr("Not connected to %1. It goes out when banter reconnects.").arg(m_config.host);
+    if (state == "locked")
+        return tr("%1's screen is locked. Held here until it's unlocked.").arg(m_config.host);
+    if (state == "no_grant")
+        return method.startsWith("send.")
+            ? tr("banterd isn't allowed to control Messages on %1 yet.").arg(m_config.host)
+            : tr("Needs Accessibility for banterd on %1: System Settings › Privacy & Security › Accessibility.").arg(m_config.host);
+    if (state == "messages_down")
+        return tr("Messages isn't running on %1.").arg(m_config.host);
+    if (state == "agent_down")
+        return tr("banterd agent isn't running on %1.").arg(m_config.host);
+    if (state == "not_built")
+        return tr("banterd can't do this yet.");
+    return tr("%1 hasn't said whether it can do this yet.").arg(m_config.host);
+}
+
+// Chats and the thread -----------------------------------------------------
+
+void Backend::scheduleRebuild() {
+    if (!m_rebuild.isActive())
+        m_rebuild.start();
+}
+
+QString Backend::nameOf(const QJsonObject &person) const {
+    const QString name = person.value("name").toString();
+    return name.isEmpty() ? person.value("handle").toString() : name;
+}
+
+QString Backend::previewOf(const QJsonObject &message, const QJsonObject &chat, bool withSender) const {
+    if (message.isEmpty())
+        return {};
+    if (message.value("kind").toString() == "group_event")
+        return message.value("group_event").toObject().value("text").toString();
+    if (message.value("kind").toString() == "unsent_notice")
+        return message.value("from_me").toBool() ? tr("You unsent a message") : tr("Unsent a message");
+    QStringList texts;
+    for (const auto &value : message.value("parts").toArray()) {
+        const QJsonObject part = value.toObject();
+        if (part.value("kind").toString() == "text") {
+            texts << part.value("text").toString().simplified();
+            continue;
+        }
+        const QJsonObject a = part.value("attachment").toObject();
+        const QString mime = a.value("mime").toString();
+        if (a.value("is_voice").toBool())
+            texts << tr("Voice message · %1").arg(durationText(a.value("duration").toDouble()));
+        else if (a.value("is_sticker").toBool())
+            texts << tr("Sticker");
+        else if (mime.startsWith("image/"))
+            texts << tr("Photo");
+        else if (mime.startsWith("video/"))
+            texts << tr("Video");
+        else
+            texts << a.value("name").toString();
+    }
+    const QString text = texts.join(' ');
+    if (message.value("from_me").toBool())
+        return tr("You: %1").arg(text);
+    if (withSender && chat.value("is_group").toBool())
+        return QString("%1: %2").arg(firstName(nameOf(message.value("sender").toObject())), text);
+    return text;
+}
+
+QString Backend::photoFor(const QString &contactId, const QString &chat, const QString &hash) const {
+    if (hash.isEmpty())
+        return {};
+    const QString path = m_cache->photo(m_photoAliases.value(hash, hash));
+    if (!path.isEmpty())
+        return QUrl::fromLocalFile(path).toString();
+    fetchPhoto(contactId, chat, hash);
+    return {};
+}
+
+QVariantMap Backend::chatRow(const QJsonObject &chat) const {
+    const QString guid = chat.value("chat").toString();
+    const QString name = chat.value("name").toString();
+    const bool isGroup = chat.value("is_group").toBool();
+    const QJsonObject last = chat.value("last_message").toObject();
+    const bool typing = m_typing.contains(guid);
+    QVariantMap row{{"key", guid},
+                    {"guid", guid},
+                    {"name", name},
+                    {"isGroup", isGroup},
+                    {"service", chat.value("service").toString()},
+                    {"sms", !typing && chat.value("service").toString() == "SMS"},
+                    {"unread", chat.value("unread").toInt()},
+                    {"typing", typing},
+                    {"preview", typing ? tr("typing…") : previewOf(last, chat, true)},
+                    {"time", formatListTime(last.value("sent").toString())},
+                    {"pinned", chat.value("pinned").toBool() || chat.value("local_pinned").toBool()}};
+
+    // Square photos: the contact's, the group's, or two members' for a group
+    // without one. Short codes, unknown numbers and people without a photo
+    // get a plain tile.
+    const QJsonObject photo = chat.value("photo").toObject();
+    const QJsonArray participants = chat.value("participants").toArray();
+    QString photo1, photo2;
+    if (photo.value("kind").toString() == "group")
+        photo1 = photoFor({}, guid, photo.value("hash").toString());
+    else if (photo.value("kind").toString() == "contact" && !participants.isEmpty())
+        photo1 = photoFor(participants.first().toObject().value("contact_id").toString(), {},
+                          photo.value("hash").toString());
+    if (photo1.isEmpty() && isGroup) {
+        QStringList found;
+        for (const auto &value : participants) {
+            const QJsonObject p = value.toObject();
+            const QString url = photoFor(p.value("contact_id").toString(), {}, p.value("photo_hash").toString());
+            if (!url.isEmpty())
+                found << url;
+            if (found.size() == 2)
+                break;
+        }
+        if (found.size() == 2) {
+            photo1 = found.at(0);
+            photo2 = found.at(1);
+        } else if (found.size() == 1) {
+            photo1 = found.at(0);
+        }
+    }
+    row["photo1"] = photo1;
+    row["photo2"] = photo2;
+    static const QRegularExpression shortCode("^\\d{3,6}$"), phone("^[+\\d][\\d\\s().-]{6,}$");
+    QString glyph;
+    if (shortCode.match(name).hasMatch())
+        glyph = "#";
+    else if (phone.match(name).hasMatch() || name.contains('@'))
+        glyph = "?";
+    else {
+        const QStringList words = name.split(' ', Qt::SkipEmptyParts);
+        for (const QString &word : words.mid(0, 2))
+            glyph += word.at(0).toUpper();
+    }
+    row["glyph"] = glyph;
+    return row;
+}
+
+void Backend::rebuildChats() {
+    QList<QJsonObject> chats = m_store->chats();
+    std::stable_sort(chats.begin(), chats.end(), [](const QJsonObject &a, const QJsonObject &b) {
+        const bool pa = a.value("pinned").toBool() || a.value("local_pinned").toBool();
+        const bool pb = b.value("pinned").toBool() || b.value("local_pinned").toBool();
+        return pa && !pb;
+    });
+    QList<QVariantMap> rows;
+    for (const QJsonObject &chat : chats)
+        rows << chatRow(chat);
+    m_chatModel->setRows(rows);
+    emit chatsUpdated();
+}
+
+void Backend::rebuildCurrentInfo() {
+    QVariantMap info;
+    if (!m_currentChat.isEmpty()) {
+        const QJsonObject chat = m_store->chat(m_currentChat);
+        info = chatRow(chat);
+        const QJsonArray participants = chat.value("participants").toArray();
+        const QString service = chat.value("service").toString("iMessage");
+        info["subtitle"] = chat.value("is_group").toBool()
+            ? tr("%1 · %n people", "", int(participants.size()) + 1).arg(service)
+            : QString("%1 · %2").arg(service, participants.isEmpty()
+                                                  ? QString()
+                                                  : participants.first().toObject().value("handle").toString());
+        info["unreadElsewhere"] = unreadTotal() - chat.value("unread").toInt();
+    }
+    if (info != m_currentChatInfo) {
+        m_currentChatInfo = info;
+        emit currentChatInfoChanged();
+    }
+}
+
+QString Backend::formatListTime(const QString &iso) {
+    const QDateTime time = parseTime(iso);
+    if (!time.isValid())
+        return {};
+    const QDate today = now().toLocalTime().date();
+    const int days = time.date().daysTo(today);
+    if (days <= 0)
+        return shortTime(time);
+    if (days < 7)
+        return QLocale().dayName(time.date().dayOfWeek(), QLocale::ShortFormat);
+    if (time.date().year() == today.year())
+        return QLocale().toString(time.date(), "MMM d");
+    return QLocale().toString(time.date(), QLocale::ShortFormat);
+}
+
+QString Backend::formatDayDivider(const QDateTime &time) {
+    const QDate today = now().toLocalTime().date();
+    const int days = time.date().daysTo(today);
+    if (days <= 0)
+        return tr("Today %1").arg(shortTime(time));
+    if (days == 1)
+        return tr("Yesterday %1").arg(shortTime(time));
+    if (days < 7)
+        return QString("%1 %2").arg(QLocale().dayName(time.date().dayOfWeek()), shortTime(time));
+    return QString("%1 %2").arg(QLocale().toString(time.date(), time.date().year() == today.year() ? "MMM d" : "MMM d, yyyy"),
+                                shortTime(time));
+}
+
+QString Backend::formatSize(qint64 bytes) {
+    if (bytes < 1024)
+        return tr("%1 B").arg(bytes);
+    if (bytes < 1024 * 1024)
+        return tr("%1 KB").arg(QLocale().toString(bytes / 1024.0, 'f', 0));
+    return tr("%1 MB").arg(QLocale().toString(bytes / 1048576.0, 'f', 1));
+}
+
+QList<QVariantMap> Backend::threadRows() const {
+    QList<QVariantMap> rows;
+    if (m_currentChat.isEmpty())
+        return rows;
+    const QJsonObject chat = m_store->chat(m_currentChat);
+    const bool isGroup = chat.value("is_group").toBool();
+    const QList<QJsonObject> messages = m_store->messages(m_currentChat, m_threadLimit);
+    const QList<OutboxItem> outbox = m_store->outbox(m_currentChat);
+
+    // Tapbacks still owed to the Mac show on their message as held.
+    QHash<QString, QStringList> held;
+    for (const OutboxItem &item : outbox)
+        if (item.method == "react" && !item.params.value("remove").toBool())
+            held[item.params.value("guid").toString()]
+                << reactionGlyph(item.params.value("kind").toString(), item.params.value("emoji").toString());
+
+    int lastFromMe = -1;
+    for (int i = 0; i < messages.size(); ++i)
+        if (messages.at(i).value("from_me").toBool() && messages.at(i).value("kind").toString("message") == "message")
+            lastFromMe = i;
+
+    QDateTime previous;
+    QString previousSender;
+    for (int i = 0; i < messages.size(); ++i) {
+        const QJsonObject m = messages.at(i);
+        const QString guid = m.value("guid").toString();
+        const QDateTime sent = parseTime(m.value("sent").toString());
+        bool divider = false;
+        if (!previous.isValid() || previous.secsTo(sent) > 3600 || previous.date() != sent.date()) {
+            rows << QVariantMap{{"key", "day:" + guid}, {"type", "day"}, {"text", formatDayDivider(sent)}};
+            divider = true;
+            previousSender.clear();
+        }
+        const bool gap = previous.isValid() && previous.secsTo(sent) > 300;
+        previous = sent;
+        const QString kind = m.value("kind").toString("message");
+        const bool fromMe = m.value("from_me").toBool();
+        const QJsonObject sender = m.value("sender").toObject();
+
+        QSet<int> unsent;
+        for (const auto &p : m.value("unsent_parts").toArray())
+            unsent.insert(p.toInt());
+        const QJsonArray parts = m.value("parts").toArray();
+        bool anyLeft = false;
+        for (const auto &p : parts)
+            if (!unsent.contains(p.toObject().value("index").toInt()))
+                anyLeft = true;
+
+        if (kind == "group_event") {
+            rows << QVariantMap{{"key", "m:" + guid}, {"type", "event"}, {"guid", guid},
+                                {"text", m.value("group_event").toObject().value("text").toString()}};
+            previousSender.clear();
+            continue;
+        }
+        if (kind == "unsent_notice" || (!parts.isEmpty() && !anyLeft)) {
+            rows << QVariantMap{{"key", "m:" + guid}, {"type", "event"}, {"guid", guid},
+                                {"text", fromMe ? tr("You unsent a message · %1").arg(shortTime(sent))
+                                                : tr("%1 unsent a message · %2").arg(firstName(nameOf(sender)), shortTime(sent))}};
+            previousSender.clear();
+            continue;
+        }
+
+        QStringList texts;
+        QVariantList attachments;
+        int actionPart = -1;
+        for (const auto &value : parts) {
+            const QJsonObject part = value.toObject();
+            const int index = part.value("index").toInt();
+            if (unsent.contains(index))
+                continue;
+            if (part.value("kind").toString() == "text") {
+                texts << part.value("text").toString();
+                if (actionPart < 0)
+                    actionPart = index;
+                continue;
+            }
+            const QJsonObject a = part.value("attachment").toObject();
+            const QString attachmentGuid = a.value("guid").toString();
+            const QString mime = a.value("mime").toString();
+            const bool image = mime.startsWith("image/") && a.value("available").toBool(true);
+            QString thumb;
+            if (image) {
+                const QString path = m_cache->attachment(attachmentGuid, "thumb");
+                if (!path.isEmpty())
+                    thumb = QUrl::fromLocalFile(path).toString();
+                else if (m_live)
+                    fetchAttachment(attachmentGuid, "thumb");
+            }
+            QString label = a.value("name").toString();
+            if (a.value("is_voice").toBool())
+                label = tr("Voice message · %1").arg(durationText(a.value("duration").toDouble()));
+            const double width = a.value("width").toDouble(), height = a.value("height").toDouble();
+            attachments << QVariantMap{{"guid", attachmentGuid},
+                                       {"name", a.value("name").toString()},
+                                       {"label", label},
+                                       {"size", formatSize(qint64(a.value("size").toDouble()))},
+                                       {"mime", mime},
+                                       {"image", image},
+                                       {"thumb", thumb},
+                                       {"aspect", width > 0 && height > 0 ? height / width : 0.66},
+                                       {"available", a.value("available").toBool(true)}};
+            if (actionPart < 0)
+                actionPart = index;
+        }
+
+        // Tapbacks: one chip per kind, naming the one person or counting them.
+        QStringList chips;
+        QHash<QString, QStringList> byKind;
+        QStringList order;
+        for (const auto &value : m.value("reactions").toArray()) {
+            const QJsonObject r = value.toObject();
+            const QString glyph = reactionGlyph(r.value("kind").toString(), r.value("emoji").toString());
+            if (!byKind.contains(glyph))
+                order << glyph;
+            byKind[glyph] << (r.value("from_me").toBool() ? tr("you") : firstName(nameOf(r.value("sender").toObject())));
+        }
+        for (const QString &glyph : order) {
+            const QStringList who = byKind.value(glyph);
+            chips << (who.size() == 1 ? QString("%1 %2").arg(glyph, who.first()) : QString("%1 %2").arg(glyph).arg(who.size()));
+        }
+
+        QString editedWas;
+        const QJsonArray edits = m.value("edits").toArray();
+        if (!edits.isEmpty())
+            editedWas = edits.first().toObject().value("text").toString();
+
+        QString replyQuote;
+        const QJsonObject replyTo = m.value("reply_to").toObject();
+        if (!replyTo.isEmpty()) {
+            const QJsonObject original = m_store->message(replyTo.value("guid").toString());
+            replyQuote = original.isEmpty() ? tr("a message") : Store::messageText(original).simplified();
+        }
+
+        QString receipt;
+        if (i == lastFromMe) {
+            const QDateTime read = parseTime(m.value("read").toString());
+            if (read.isValid())
+                receipt = tr("Read %1").arg(shortTime(read));
+            else if (!m.value("delivered").toString().isEmpty())
+                receipt = tr("Delivered");
+            else if (m.value("service").toString() == "SMS")
+                receipt = tr("Sent as text message");
+        }
+
+        const QString senderName = fromMe ? QString() : nameOf(sender);
+        const bool showSender = isGroup && !fromMe && senderName != previousSender;
+        previousSender = fromMe ? QString() : senderName;
+
+        rows << QVariantMap{{"key", "m:" + guid},
+                            {"type", "message"},
+                            {"guid", guid},
+                            {"part", qMax(0, actionPart)},
+                            {"fromMe", fromMe},
+                            {"text", texts.join('\n')},
+                            {"sender", showSender ? firstName(senderName) : QString()},
+                            {"time", shortTime(sent)},
+                            {"sms", m.value("service").toString() == "SMS"},
+                            {"attachments", attachments},
+                            {"reactions", chips.join("  ")},
+                            {"held", held.value(guid).isEmpty() ? QString()
+                                                                : tr("%1 held").arg(held.value(guid).join(' '))},
+                            {"edited", !edits.isEmpty()},
+                            {"editedWas", editedWas},
+                            {"replyQuote", replyQuote},
+                            {"threadReplies", m.value("thread_reply_count").toInt()},
+                            {"receipt", receipt},
+                            {"rowid", m.value("rowid").toVariant()},
+                            {"gapBefore", gap && !divider}};
+    }
+
+    // Sends the Mac hasn't confirmed: queued offline, held, in flight or failed.
+    for (const OutboxItem &item : outbox) {
+        if (item.method != "send.text" && item.method != "reply" && item.method != "send.file")
+            continue;
+        if (m_matched.contains(item.clientId))
+            continue;
+        QString replyQuote;
+        if (item.method == "reply") {
+            const QJsonObject original = m_store->message(item.params.value("guid").toString());
+            replyQuote = Store::messageText(original).simplified();
+        }
+        rows << QVariantMap{{"key", "out:" + item.clientId},
+                            {"type", "pending"},
+                            {"clientId", item.clientId},
+                            {"fromMe", true},
+                            {"text", item.method == "send.file" ? item.params.value("name").toString()
+                                                                : item.params.value("text").toString()},
+                            {"replyQuote", replyQuote},
+                            {"sms", chat.value("service").toString() == "SMS"},
+                            {"sendState", item.state},
+                            {"error", item.state == "failed" ? item.error
+                                      : item.state == "held" ? explainCapability(item.method) : QString()}};
+    }
+    return rows;
+}
+
+void Backend::rebuildThread() {
+    // Every row carries every role, so QML's required properties never see
+    // undefined.
+    static const QVariantMap defaults{
+        {"type", QString()}, {"guid", QString()}, {"part", 0}, {"fromMe", false}, {"text", QString()},
+        {"sender", QString()}, {"time", QString()}, {"sms", false}, {"attachments", QVariantList()},
+        {"reactions", QString()}, {"held", QString()}, {"edited", false}, {"editedWas", QString()},
+        {"replyQuote", QString()}, {"threadReplies", 0}, {"receipt", QString()}, {"clientId", QString()},
+        {"sendState", QString()}, {"error", QString()}, {"rowid", 0}, {"gapBefore", false}};
+    QList<QVariantMap> rows = threadRows();
+    for (QVariantMap &row : rows)
+        for (auto it = defaults.begin(); it != defaults.end(); ++it)
+            if (!row.contains(it.key()))
+                row.insert(it.key(), it.value());
+    m_threadModel->setRows(rows);
+    emit threadChanged();
+}
+
+QString Backend::typingName() const {
+    if (m_currentChat.isEmpty() || !m_typing.contains(m_currentChat))
+        return {};
+    const QJsonObject chat = m_store->chat(m_currentChat);
+    if (chat.value("is_group").toBool())
+        return tr("Someone");
+    return firstName(chat.value("name").toString());
+}
+
+int Backend::queuedCount() const {
+    int count = 0;
+    for (const OutboxItem &item : m_store->outbox())
+        if (item.state != "failed")
+            ++count;
+    return count;
+}
+
+int Backend::heldCount() const {
+    int count = 0;
+    for (const OutboxItem &item : m_store->outbox())
+        if (item.state == "held")
+            ++count;
+    return count;
+}
+
+int Backend::unreadTotal() const {
+    int total = 0;
+    for (const QVariantMap &row : m_chatModel->rows())
+        total += row.value("unread").toInt();
+    return total;
+}
+
+int Backend::savedMessages() const {
+    return m_store->messageCount();
+}
+
+bool Backend::hasMore() const {
+    if (m_currentChat.isEmpty())
+        return false;
+    return m_moreBefore.value(m_currentChat, true) || m_store->messageCount(m_currentChat) > m_threadLimit;
+}
+
+void Backend::openChat(const QString &guid) {
+    if (guid != m_currentChat) {
+        if (m_typingSent)
+            setTyping(false);
+        m_currentChat = guid;
+        m_threadLimit = 200;
+        emit currentChatChanged();
+        rebuildThread();
+        rebuildCurrentInfo();
+        emit typingChanged();
+        if (m_live && !guid.isEmpty())
+            loadPage(guid, -1);
+    }
+    if (guid.isEmpty())
+        return;
+    m_notifier->dismiss(guid);
+    if (m_windowActive && m_store->chat(guid).value("unread").toInt() > 0)
+        markRead(guid);
+}
+
+void Backend::closeChat() {
+    openChat({});
+}
+
+QString Backend::nextChat(int step) const {
+    const auto &rows = m_chatModel->rows();
+    if (rows.isEmpty())
+        return {};
+    const int current = m_chatModel->indexOf(m_currentChat);
+    int next = current < 0 ? (step > 0 ? 0 : int(rows.size()) - 1) : current + step;
+    next = qBound(0, next, int(rows.size()) - 1);
+    return rows.at(next).value("guid").toString();
+}
+
+QString Backend::nextUnread() const {
+    const auto &rows = m_chatModel->rows();
+    const int current = m_chatModel->indexOf(m_currentChat);
+    for (int offset = 1; offset <= rows.size(); ++offset) {
+        const QVariantMap &row = rows.at((current + offset + rows.size()) % rows.size());
+        if (row.value("unread").toInt() > 0 && row.value("guid").toString() != m_currentChat)
+            return row.value("guid").toString();
+    }
+    return {};
+}
+
+void Backend::togglePin(const QString &guid) {
+    if (!guid.isEmpty())
+        m_store->setLocalPinned(guid, !m_store->localPinned(guid));
+}
+
+void Backend::loadOlder() {
+    if (m_currentChat.isEmpty())
+        return;
+    const int stored = m_store->messageCount(m_currentChat);
+    if (stored > m_threadLimit) {
+        m_threadLimit += 100;
+        rebuildThread();
+        return;
+    }
+    if (!m_live || !m_moreBefore.value(m_currentChat, true))
+        return;
+    const QList<QJsonObject> oldest = m_store->messages(m_currentChat, m_threadLimit);
+    if (oldest.isEmpty())
+        return;
+    m_threadLimit += 50;
+    loadPage(m_currentChat, oldest.first().value("rowid").toInteger());
+}
+
+void Backend::setWindowActive(bool active) {
+    if (active == m_windowActive)
+        return;
+    m_windowActive = active;
+    emit windowActiveChanged();
+    if (active && !m_currentChat.isEmpty()) {
+        m_notifier->dismiss(m_currentChat);
+        if (m_store->chat(m_currentChat).value("unread").toInt() > 0)
+            markRead(m_currentChat);
+    }
+}
+
+// Writes -------------------------------------------------------------------
+
+QString Backend::enqueue(const QString &method, const QString &chat, const QJsonObject &params, const QString &) {
+    const QString state = capability(method);
+    if (refuses(method))
+        return explainCapability(method);
+    OutboxItem item;
+    item.clientId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    item.chat = chat;
+    item.method = method;
+    item.params = params;
+    item.params["client_id"] = item.clientId;
+    item.state = state == "ok" || state == "offline" || state == "unknown" ? "queued" : "held";
+    item.error = item.state == "held" ? state : QString();
+    item.created = QDateTime::currentDateTimeUtc();
+    m_store->addOutbox(item);
+    pump();
+    return {};
+}
+
+void Backend::pump() {
+    if (!m_live || !m_inFlight.isEmpty())
+        return;
+    for (const OutboxItem &item : m_store->outbox()) {
+        if (item.state == "failed")
+            continue;
+        const QString state = capability(item.method);
+        if (refuses(item.method)) {
+            m_store->updateOutbox(item.clientId, "failed", explainCapability(item.method));
+            continue;
+        }
+        // `unknown` means banterd will try and confirm against chat.db.
+        if (state != "ok" && state != "unknown") {
+            if (item.state != "held" || item.error != state)
+                m_store->updateOutbox(item.clientId, "held", state);
+            continue;
+        }
+        // One write at a time, oldest first, so messages land in the order
+        // they were typed.
+        m_inFlight = item.clientId;
+        m_store->updateOutbox(item.clientId, "sending");
+        const QString clientId = item.clientId;
+        if (item.method == "send.file") {
+            QJsonObject params = item.params;
+            const QString path = params.take("path").toString();
+            const qint64 size = qint64(params.value("size").toDouble());
+            m_connection->request("send.file", params,
+                                  [this, clientId, path, size](const QJsonValue &result, const RpcError &error) {
+                                      if (!error.isNull() || result.toObject().value("state").toString() == "confirmed") {
+                                          finishWrite(clientId, result, error);
+                                          return;
+                                      }
+                                      // banterd says how much of this upload it
+                                      // already holds, so a retry resumes there.
+                                      sendFileChunks(clientId, path, size,
+                                                     qint64(result.toObject().value("offset").toDouble()));
+                                  },
+                                  20000);
+        } else {
+            m_connection->request(item.method, item.params,
+                                  [this, clientId](const QJsonValue &result, const RpcError &error) {
+                                      finishWrite(clientId, result, error);
+                                  },
+                                  (deadlineSeconds(item.method) + 15) * 1000);
+        }
+        return;
+    }
+}
+
+void Backend::sendFileChunks(const QString &clientId, const QString &path, qint64 size, qint64 from) {
+    // 192 KiB of bytes is 256 KiB of base64, the protocol's chunk limit.
+    const qint64 chunk = 192 * 1024;
+    auto sendFrom = std::make_shared<std::function<void(qint64)>>();
+    *sendFrom = [this, clientId, path, size, chunk, sendFrom](qint64 offset) {
+        QFile file(path);
+        if (!file.open(QIODevice::ReadOnly) || !file.seek(offset)) {
+            finishWrite(clientId, {}, {"failed", tr("Can't read %1").arg(QFileInfo(path).fileName()), {}});
+            return;
+        }
+        const QByteArray data = file.read(chunk);
+        const qint64 next = offset + data.size();
+        m_connection->request("send.file.chunk",
+                              {{"client_id", clientId}, {"offset", offset}, {"data", QString::fromLatin1(data.toBase64())}},
+                              [this, clientId, next, size, sendFrom](const QJsonValue &result, const RpcError &error) {
+                                  if (!error.isNull() || next >= size) {
+                                      finishWrite(clientId, result, error);
+                                      return;
+                                  }
+                                  const QJsonValue offset = result.toObject().value("offset");
+                                  (*sendFrom)(offset.isDouble() ? qint64(offset.toDouble()) : next);
+                              },
+                              next >= size ? (deadlineSeconds("send.file") + 15) * 1000 : 30000);
+    };
+    (*sendFrom)(qBound<qint64>(0, from, size));
+}
+
+void Backend::finishWrite(const QString &clientId, const QJsonValue &result, const RpcError &error) {
+    if (m_inFlight == clientId)
+        m_inFlight.clear();
+    const OutboxItem item = m_store->outboxItem(clientId);
+    if (item.clientId.isEmpty()) {
+        QTimer::singleShot(0, this, &Backend::pump);
+        return;
+    }
+    if (error.isNull()) {
+        const QJsonObject message = result.toObject().value("message").toObject();
+        if (!message.isEmpty()) {
+            m_store->upsertMessage(message);
+            QJsonObject chat = m_store->chat(message.value("chat").toString());
+            if (!chat.isEmpty() && message.value("sent").toString() >= chat.value("last_message").toObject().value("sent").toString()
+                && item.method != "react" && item.method != "edit" && item.method != "unsend" && item.method != "chat.markRead") {
+                chat["last_message"] = message;
+                m_store->upsertChat(chat);
+            }
+        }
+        if (item.method == "chat.markRead") {
+            const QJsonObject answered = result.toObject().value("chat").toObject();
+            QJsonObject chat = answered.isEmpty() ? m_store->chat(item.chat) : answered;
+            if (!chat.isEmpty() && chat.value("unread").toInt() != 0) {
+                chat["unread"] = 0;
+                m_store->upsertChat(chat);
+            }
+        }
+        m_store->removeOutbox(clientId);
+        m_matched.remove(clientId);
+    } else if (error.kind == "disconnected" || error.kind == "timeout") {
+        // Retried with the same client_id, so banterd answers a repeat with
+        // the first result instead of sending twice.
+        m_store->updateOutbox(clientId, "queued");
+    } else if (error.kind == "unavailable") {
+        m_store->updateOutbox(clientId, "held", error.data.value("reason").toString("unknown"));
+    } else if (error.kind == "unconfirmed") {
+        m_matched.remove(clientId);
+        m_store->updateOutbox(clientId, "failed",
+                              tr("Messages didn't confirm it. Check on %1 before trying again.").arg(m_config.host));
+    } else if (error.kind == "refused") {
+        m_matched.remove(clientId);
+        m_store->updateOutbox(clientId, "failed",
+                              error.message.isEmpty() ? tr("Messages refused it.") : error.message);
+    } else {
+        m_matched.remove(clientId);
+        m_store->updateOutbox(clientId, "failed", error.message.isEmpty() ? error.kind : error.message);
+    }
+    if (item.method != "chat.markRead" && item.method != "send.text" && !error.isNull()
+        && error.kind != "disconnected" && error.kind != "timeout" && error.kind != "unavailable")
+        setNotice(m_store->outboxItem(clientId).error);
+    QTimer::singleShot(0, this, &Backend::pump);
+}
+
+QString Backend::sendText(const QString &text) {
+    return sendTextTo(m_currentChat, text);
+}
+
+QString Backend::sendTextTo(const QString &chat, const QString &text) {
+    const QString trimmed = text.trimmed();
+    if (chat.isEmpty() || trimmed.isEmpty())
+        return {};
+    return enqueue("send.text", chat, {{"chat", chat}, {"text", trimmed}});
+}
+
+QString Backend::sendReply(const QString &guid, int part, const QString &text) {
+    const QString trimmed = text.trimmed();
+    const QString chat = m_store->message(guid).value("chat").toString(m_currentChat);
+    if (trimmed.isEmpty() || chat.isEmpty())
+        return {};
+    return enqueue("reply", chat, {{"chat", chat}, {"guid", guid}, {"part", part}, {"text", trimmed}});
+}
+
+QString Backend::react(const QString &guid, int part, const QString &kind, const QString &emoji) {
+    const QJsonObject message = m_store->message(guid);
+    const QString chat = message.value("chat").toString();
+    if (chat.isEmpty())
+        return tr("That message isn't here any more.");
+    // Choosing the tapback already there takes it back, as in Messages.
+    bool remove = false;
+    for (const auto &value : message.value("reactions").toArray()) {
+        const QJsonObject r = value.toObject();
+        if (r.value("from_me").toBool() && r.value("kind").toString() == kind && r.value("part").toInt() == part
+            && (kind != "emoji" || r.value("emoji").toString() == emoji))
+            remove = true;
+    }
+    QJsonObject params{{"chat", chat}, {"guid", guid}, {"part", part}, {"kind", kind}};
+    if (!emoji.isEmpty())
+        params["emoji"] = emoji;
+    if (remove)
+        params["remove"] = true;
+    return enqueue("react", chat, params);
+}
+
+QString Backend::edit(const QString &guid, int part, const QString &text) {
+    const QVariantMap actions = messageActions(guid);
+    if (!actions.value("canEdit").toBool())
+        return actions.value("editWhyNot").toString();
+    const QString trimmed = text.trimmed();
+    if (trimmed.isEmpty())
+        return tr("An edit can't be empty. Unsend it instead.");
+    return enqueue("edit", m_store->message(guid).value("chat").toString(), {{"guid", guid}, {"part", part}, {"text", trimmed}});
+}
+
+QString Backend::unsend(const QString &guid, int part) {
+    const QVariantMap actions = messageActions(guid);
+    if (!actions.value("canUnsend").toBool())
+        return actions.value("unsendWhyNot").toString();
+    return enqueue("unsend", m_store->message(guid).value("chat").toString(), {{"guid", guid}, {"part", part}});
+}
+
+QString Backend::markRead(const QString &chat) {
+    if (chat.isEmpty())
+        return {};
+    if (refuses("chat.markRead"))
+        return explainCapability("chat.markRead");
+    // One owed mark-as-read per chat is enough.
+    for (const OutboxItem &item : m_store->outbox(chat))
+        if (item.method == "chat.markRead" && item.state != "sending")
+            return {};
+    return enqueue("chat.markRead", chat, {{"chat", chat}});
+}
+
+QString Backend::sendFile(const QString &path) {
+    const QFileInfo info(path);
+    if (m_currentChat.isEmpty())
+        return tr("Open a chat first.");
+    if (!info.isFile() || !info.isReadable())
+        return tr("Can't read %1").arg(info.fileName());
+    return enqueue("send.file", m_currentChat,
+                   {{"chat", m_currentChat}, {"name", info.fileName()}, {"size", double(info.size())},
+                    {"sha256", Cache::sha256Of(path)}, {"path", info.absoluteFilePath()}});
+}
+
+QString Backend::pasteImage() {
+    const QImage image = QGuiApplication::clipboard()->image();
+    if (image.isNull())
+        return tr("There's no image on the clipboard.");
+    // Pasted images are kept beside the cache until banterd confirms them.
+    const QString directory = m_cache->directory() + "/outgoing";
+    QDir().mkpath(directory);
+    const QString path = directory + "/" + tr("Pasted image") + " "
+        + QDateTime::currentDateTime().toString("yyyy-MM-dd HH.mm.ss") + ".png";
+    if (!image.save(path, "PNG"))
+        return tr("Couldn't save the pasted image.");
+    return sendFile(path);
+}
+
+bool Backend::clipboardHasImage() const {
+    const QMimeData *data = QGuiApplication::clipboard()->mimeData();
+    return data && data->hasImage();
+}
+
+QString Backend::attachFile() {
+    if (m_currentChat.isEmpty())
+        return tr("Open a chat first.");
+    if (!m_picker) {
+        m_picker = new PortalPicker(this);
+        connect(m_picker, &PortalPicker::picked, this, [this](const QStringList &paths) {
+            for (const QString &path : paths) {
+                const QString error = sendFile(path);
+                if (!error.isEmpty())
+                    setNotice(error);
+            }
+        });
+    }
+    if (!m_picker->open(tr("Attach a file")))
+        return tr("No file picker: xdg-desktop-portal isn't answering.");
+    return {};
+}
+
+void Backend::setTyping(bool on) {
+    if (on == m_typingSent || m_currentChat.isEmpty() || capability("typing.set") != "ok")
+        return;
+    m_typingSent = on;
+    m_connection->request("typing.set", {{"chat", m_currentChat}, {"on", on}});
+}
+
+void Backend::cancelOutbox(const QString &clientId) {
+    // One already on its way can't be called back.
+    if (clientId == m_inFlight)
+        return;
+    m_store->removeOutbox(clientId);
+}
+
+void Backend::retryOutbox(const QString &clientId) {
+    const OutboxItem item = m_store->outboxItem(clientId);
+    if (item.clientId.isEmpty() || item.state != "failed")
+        return;
+    m_store->updateOutbox(clientId, "queued");
+    pump();
+}
+
+QVariantMap Backend::messageActions(const QString &guid) const {
+    const QJsonObject m = m_store->message(guid);
+    QVariantMap result;
+    if (m.isEmpty())
+        return result;
+    const bool fromMe = m.value("from_me").toBool();
+    int part = 0;
+    QString text;
+    for (const auto &value : m.value("parts").toArray()) {
+        const QJsonObject p = value.toObject();
+        if (p.value("kind").toString() == "text") {
+            part = p.value("index").toInt();
+            text = p.value("text").toString();
+            break;
+        }
+    }
+    const QDateTime sent = QDateTime::fromString(m.value("sent").toString(), Qt::ISODateWithMs);
+    const qint64 age = sent.isValid() ? sent.secsTo(now()) : 1e9;
+    int edits = 0;
+    for (const auto &e : m.value("edits").toArray())
+        if (e.toObject().value("part").toInt() == part)
+            ++edits;
+    const qint64 editLeft = 15 * 60 - age, unsendLeft = 2 * 60 - age;
+    const int editsLeft = 5 - edits;
+
+    QString myReaction;
+    for (const auto &value : m.value("reactions").toArray())
+        if (value.toObject().value("from_me").toBool())
+            myReaction = value.toObject().value("kind").toString();
+
+    auto note = [this](const QString &method) {
+        const QString state = capability(method);
+        return state == "ok" ? QString()
+            : state == "locked" || state == "offline" ? tr("held")
+            : state == "no_grant" ? tr("needs Accessibility")
+            : explainCapability(method);
+    };
+    result["guid"] = guid;
+    result["part"] = part;
+    result["text"] = text;
+    result["fromMe"] = fromMe;
+    result["myReaction"] = myReaction;
+    result["react"] = capability("react");
+    result["reactAvailable"] = !refuses("react");
+    result["reactNote"] = note("react");
+    result["reply"] = capability("reply");
+    result["replyAvailable"] = !refuses("reply");
+    result["replyNote"] = note("reply");
+    const bool canEdit = fromMe && !text.isEmpty() && editLeft > 0 && editsLeft > 0;
+    result["canEdit"] = canEdit && !refuses("edit");
+    result["showEdit"] = fromMe && !text.isEmpty();
+    result["editNote"] = !canEdit ? (editsLeft <= 0 ? tr("no edits left") : tr("15 minutes have passed"))
+        : refuses("edit") ? note("edit")
+        : tr("%1 min left · %n edits left", "", editsLeft).arg((editLeft + 59) / 60);
+    result["editWhyNot"] = !canEdit ? tr("Messages allows edits for 15 minutes, 5 times.") : explainCapability("edit");
+    const bool canUnsend = fromMe && unsendLeft > 0;
+    result["canUnsend"] = canUnsend && !refuses("unsend");
+    result["showUnsend"] = fromMe;
+    result["unsendNote"] = !canUnsend ? tr("2 minutes have passed")
+        : refuses("unsend") ? note("unsend")
+        : tr("%1 left").arg(durationText(double(unsendLeft)));
+    result["unsendWhyNot"] = !canUnsend ? tr("Messages allows unsending for 2 minutes.") : explainCapability("unsend");
+    QStringList receipt;
+    if (fromMe) {
+        const QDateTime delivered = parseTime(m.value("delivered").toString()), read = parseTime(m.value("read").toString());
+        if (delivered.isValid())
+            receipt << tr("Delivered %1").arg(shortTime(delivered));
+        if (read.isValid())
+            receipt << tr("Read %1").arg(shortTime(read));
+        if (receipt.isEmpty())
+            receipt << tr("Sent %1").arg(shortTime(parseTime(m.value("sent").toString())));
+    } else {
+        receipt << tr("Received %1").arg(shortTime(parseTime(m.value("sent").toString())));
+    }
+    result["receipt"] = receipt.join(" · ");
+    return result;
+}
+
+QString Backend::lastEditable() const {
+    const QList<QJsonObject> messages = m_store->messages(m_currentChat, 30);
+    for (auto it = messages.crbegin(); it != messages.crend(); ++it)
+        if (it->value("from_me").toBool())
+            return messageActions(it->value("guid").toString()).value("canEdit").toBool() ? it->value("guid").toString()
+                                                                                          : QString();
+    return {};
+}
+
+void Backend::openAttachment(const QString &guid) {
+    QString mime;
+    for (const QVariantMap &row : m_threadModel->rows())
+        for (const QVariant &value : row.value("attachments").toList())
+            if (value.toMap().value("guid").toString() == guid)
+                mime = value.toMap().value("mime").toString();
+    // HEIC and other Apple formats open as a JPEG banterd converts.
+    const bool convert = mime == "image/heic" || mime == "image/heif" || mime == "image/tiff";
+    setNotice(tr("Opening…"));
+    fetchAttachment(guid, convert ? "jpeg" : "original", [this](const QString &path) {
+        if (path.isEmpty()) {
+            setNotice(tr("Couldn't download the attachment."));
+            return;
+        }
+        setNotice({});
+        QDesktopServices::openUrl(QUrl::fromLocalFile(path));
+    });
+}
+
+void Backend::copyText(const QString &text) {
+    QGuiApplication::clipboard()->setText(text);
+    setNotice(tr("Copied"));
+    QTimer::singleShot(1500, this, [this] {
+        if (m_notice == tr("Copied"))
+            setNotice({});
+    });
+}
+
+// Photos and attachments ----------------------------------------------------
+
+void Backend::fetchPhoto(const QString &contactId, const QString &chat, const QString &hash) const {
+    if (!m_live || hash.isEmpty() || m_photoRequests.contains(hash))
+        return;
+    m_photoRequests.insert(hash);
+    auto *self = const_cast<Backend *>(this);
+    m_connection->request(
+        "contact.photo",
+        {{"contact_id", contactId.isEmpty() ? QJsonValue() : QJsonValue(contactId)},
+         {"chat", chat.isEmpty() ? QJsonValue() : QJsonValue(chat)},
+         {"size", "thumb"},
+         {"known_hash", QJsonValue()}},
+        [self, hash](const QJsonValue &result, const RpcError &error) {
+            if (!error.isNull()) {
+                if (error.kind == "disconnected" || error.kind == "timeout")
+                    self->m_photoRequests.remove(hash);
+                return;
+            }
+            const QJsonObject object = result.toObject();
+            if (object.value("status").toString() != "ok")
+                return;
+            const QString actual = object.value("hash").toString(hash);
+            const QString path = self->m_cache->storePhoto(
+                actual, object.value("mime").toString("image/jpeg"),
+                QByteArray::fromBase64(object.value("data").toString().toLatin1()));
+            if (path.isEmpty())
+                return;
+            if (actual != hash)
+                self->m_photoAliases.insert(hash, actual);
+            self->scheduleRebuild();
+        },
+        30000);
+}
+
+void Backend::fetchAttachment(const QString &guid, const QString &variant,
+                              std::function<void(const QString &)> done) const {
+    const QString cached = m_cache->attachment(guid, variant);
+    if (!cached.isEmpty()) {
+        if (done)
+            done(cached);
+        return;
+    }
+    const QString key = guid + "|" + variant;
+    if (m_downloads.contains(key)) {
+        if (done)
+            m_downloads[key].waiters << done;
+        return;
+    }
+    if (!m_live) {
+        if (done)
+            done({});
+        return;
+    }
+    Download download;
+    download.variant = variant;
+    if (done)
+        download.waiters << done;
+    m_downloads.insert(key, download);
+    QFile::remove(m_cache->partialPath(guid, variant));
+    fetchChunk(guid, variant, 0);
+}
+
+void Backend::fetchChunk(const QString &guid, const QString &variant, qint64 offset) const {
+    auto *self = const_cast<Backend *>(this);
+    const QString key = guid + "|" + variant;
+    auto finish = [self, key, guid](const QString &path) {
+        const Download download = self->m_downloads.take(key);
+        for (const auto &waiter : download.waiters)
+            waiter(path);
+        if (!path.isEmpty())
+            self->scheduleRebuild();
+        Q_UNUSED(guid);
+    };
+    m_connection->request(
+        "attachment.get", {{"guid", guid}, {"variant", variant}, {"offset", offset}},
+        [self, key, guid, variant, offset, finish](const QJsonValue &result, const RpcError &error) {
+            if (!error.isNull()) {
+                QFile::remove(self->m_cache->partialPath(guid, variant));
+                finish({});
+                return;
+            }
+            const QJsonObject object = result.toObject();
+            if (offset == 0) {
+                self->m_downloads[key].mime = object.value("mime").toString();
+                self->m_downloads[key].sha256 = object.value("sha256").toString();
+            }
+            const QByteArray data = QByteArray::fromBase64(object.value("data").toString().toLatin1());
+            QFile partial(self->m_cache->partialPath(guid, variant));
+            if (!partial.open(QIODevice::ReadWrite) || partial.size() != offset || !partial.seek(offset)
+                || partial.write(data) != data.size()) {
+                partial.remove();
+                finish({});
+                return;
+            }
+            partial.close();
+            if (object.value("done").toBool() || data.isEmpty()) {
+                const Download download = self->m_downloads.value(key);
+                finish(self->m_cache->commitAttachment(guid, variant, download.mime, download.sha256));
+                return;
+            }
+            self->fetchChunk(guid, variant, offset + data.size());
+        },
+        60000);
+}
+
+// Notifications ---------------------------------------------------------------
+
+void Backend::notifyIncoming(const QJsonObject &incoming) {
+    const QJsonObject message = Store::withoutPluginPayloads(incoming);
+    const QString chatGuid = message.value("chat").toString();
+    if (m_windowActive && chatGuid == m_currentChat)
+        return;
+    if (message.value("kind").toString("message") != "message")
+        return;
+    const QJsonObject chat = m_store->chat(chatGuid);
+    const QJsonObject sender = message.value("sender").toObject();
+    Notifier::Note note;
+    note.chat = chatGuid;
+    note.guid = message.value("guid").toString();
+    note.summary = chat.value("is_group").toBool()
+        ? tr("%1 · %2").arg(nameOf(sender), chat.value("name").toString())
+        : nameOf(sender);
+    note.body = previewOf(message, chat, false);
+    const QString photo = m_cache->photo(m_photoAliases.value(sender.value("photo_hash").toString(),
+                                                              sender.value("photo_hash").toString()));
+    note.image = photo;
+    note.actions = QStringList{"default", tr("Open"), "reply", tr("Reply")};
+    if (!refuses("react"))
+        note.actions << "like" << "👍";
+    if (!refuses("chat.markRead"))
+        note.actions << "read" << tr("Mark read");
+    m_notifier->show(note);
+}
+
+void Backend::onNotificationAction(const QString &chat, const QString &guid, const QString &key) {
+    if (key == "default") {
+        openChat(chat);
+        emit showChat(chat);
+    } else if (key == "reply") {
+        emit quickReplyRequested(chat);
+    } else if (key == "like") {
+        react(guid, 0, "like");
+    } else if (key == "read") {
+        markRead(chat);
+    }
+}
+
+void Backend::setNotice(const QString &notice) {
+    if (notice == m_notice)
+        return;
+    m_notice = notice;
+    emit noticeChanged();
+}
+
+void Backend::dismissNotice() {
+    setNotice({});
+}
+
+QVariantMap Backend::quickReplyTarget(const QString &requested) const {
+    QString chatGuid = requested;
+    if (chatGuid.isEmpty()) {
+        for (const QVariantMap &row : m_chatModel->rows())
+            if (row.value("unread").toInt() > 0) {
+                chatGuid = row.value("guid").toString();
+                break;
+            }
+    }
+    if (chatGuid.isEmpty() && !m_chatModel->rows().isEmpty())
+        chatGuid = m_chatModel->rows().first().value("guid").toString();
+    const QJsonObject chat = m_store->chat(chatGuid);
+    if (chat.isEmpty())
+        return {};
+    QString last;
+    const QList<QJsonObject> messages = m_store->messages(chatGuid, 20);
+    for (auto it = messages.crbegin(); it != messages.crend(); ++it)
+        if (!it->value("from_me").toBool() && it->value("kind").toString("message") == "message") {
+            last = previewOf(*it, chat, true);
+            break;
+        }
+    if (last.isEmpty())
+        last = previewOf(chat.value("last_message").toObject(), chat, true);
+    return {{"chat", chatGuid}, {"name", chat.value("name").toString()}, {"last", last},
+            {"service", chat.value("service").toString("iMessage")}};
+}
+
+// Search ---------------------------------------------------------------------
+
+void Backend::search(const QString &query, bool onlyCurrentChat) {
+    const int generation = ++m_searchGeneration;
+    m_searchQuery = query;
+    const QString needle = Store::normalize(query.trimmed());
+    const QString scope = onlyCurrentChat ? m_currentChat : QString();
+
+    auto highlight = [needle](const QString &text) {
+        const QString normalized = Store::normalize(text);
+        const qsizetype at = normalized.size() == text.size() ? normalized.indexOf(needle) : -1;
+        if (needle.isEmpty() || at < 0)
+            return text.toHtmlEscaped();
+        return text.left(at).toHtmlEscaped() + "<b>" + text.mid(at, needle.size()).toHtmlEscaped() + "</b>"
+            + text.mid(at + needle.size()).toHtmlEscaped();
+    };
+
+    auto build = [this, needle, scope, highlight] {
+        QVariantList people, messages;
+        if (!needle.isEmpty() && scope.isEmpty()) {
+            for (const QJsonObject &chat : m_store->chats()) {
+                bool match = Store::normalize(chat.value("name").toString()).contains(needle);
+                for (const auto &p : chat.value("participants").toArray())
+                    match = match || Store::normalize(p.toObject().value("name").toString()).contains(needle);
+                if (!match)
+                    continue;
+                QVariantMap row = chatRow(chat);
+                row["html"] = highlight(chat.value("name").toString());
+                row["detail"] = tr("last message %1").arg(formatListTime(chat.value("last_message").toObject().value("sent").toString()));
+                people << row;
+                if (people.size() == 5)
+                    break;
+            }
+        }
+        for (const QJsonObject &m : m_store->search(needle, scope, 40)) {
+            const QJsonObject chat = m_store->chat(m.value("chat").toString());
+            QString prefix;
+            if (m.value("from_me").toBool())
+                prefix = tr("You") + ": ";
+            else if (chat.value("is_group").toBool())
+                prefix = firstName(nameOf(m.value("sender").toObject())) + ": ";
+            const QString text = Store::messageText(m).simplified();
+            const QDateTime sent = parseTime(m.value("sent").toString());
+            messages << QVariantMap{{"chat", m.value("chat").toString()},
+                                    {"guid", m.value("guid").toString()},
+                                    {"title", chat.value("name").toString()},
+                                    {"html", prefix.toHtmlEscaped() + highlight(text)},
+                                    {"time", sent.date() == now().toLocalTime().date() ? formatDayDivider(sent)
+                                                                                         : formatListTime(m.value("sent").toString())}};
+        }
+        m_peopleResults = people;
+        m_messageResults = messages;
+        emit searchChanged();
+    };
+    build();
+
+    // banterd searches all of chat.db, not just what's mirrored here; its
+    // matches join the mirror so they're there offline next time.
+    if (m_live && needle.size() >= 2) {
+        m_connection->request("messages.search",
+                              {{"query", query.trimmed()},
+                               {"chat", scope.isEmpty() ? QJsonValue() : QJsonValue(scope)},
+                               {"limit", 50}},
+                              [this, generation, build](const QJsonValue &result, const RpcError &error) {
+                                  if (!error.isNull() || generation != m_searchGeneration)
+                                      return;
+                                  for (const auto &m : result.toObject().value("messages").toArray())
+                                      m_store->upsertMessage(m.toObject());
+                                  build();
+                              });
+    }
+}
+
+int Backend::jumpTo(const QString &chat, const QString &guid) {
+    openChat(chat);
+    const QJsonObject message = m_store->message(guid);
+    if (message.isEmpty())
+        return -1;
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        rebuildThread();
+        const int index = m_threadModel->indexOf("m:" + guid);
+        if (index >= 0)
+            return index;
+        if (m_threadLimit >= m_store->messageCount(chat))
+            break;
+        m_threadLimit *= 2;
+    }
+    return -1;
+}
+
+// First run --------------------------------------------------------------------
+
+bool Backend::setupDone() const {
+    return m_store->meta("setup_done") == "1";
+}
+
+void Backend::finishSetup() {
+    m_store->setMeta("setup_done", "1");
+    emit setupChanged();
+}
+
+bool Backend::askToConnect() const {
+    return !setupDone() && m_store->meta("connect_approved") != "1" && m_connection->state() == Connection::Stopped;
+}
+
+void Backend::checkAgain() {
+    if (askToConnect()) {
+        m_store->setMeta("connect_approved", "1");
+        m_connection->start();
+        emit setupChanged();
+        return;
+    }
+    if (!m_connection->isOpen())
+        m_connection->retryNow();
+    else
+        refreshChats();
+}
+
+QVariantList Backend::checks() const {
+    QVariantList list;
+    const QString error = m_connection->lastError();
+    const bool open = m_connection->isOpen() || m_live;
+    const bool failing = m_connection->state() == Connection::Waiting;
+    const bool missing = error.contains("command not found") || error.contains("No such file");
+
+    auto item = [](const QString &title, const QString &state, const QString &value = {}, const QString &detail = {}) {
+        return QVariantMap{{"title", title}, {"state", state}, {"value", value}, {"detail", detail}};
+    };
+
+    if (askToConnect())
+        list << item(tr("Connect to %1 over SSH").arg(m_config.host), "waiting", {},
+                     tr("banter runs “banterd serve” on %1 and reads Messages from there. Nothing connects until you press ↵.")
+                         .arg(m_config.host));
+    else if (m_everOpened)
+        list << item(tr("Reach %1 over SSH").arg(m_config.host), "done", tr("%1 ms").arg(m_connection->helloMilliseconds()));
+    else if (failing && !missing)
+        list << item(tr("Reach %1 over SSH").arg(m_config.host), "failed", {}, error);
+    else
+        list << item(tr("Reach %1 over SSH").arg(m_config.host), missing ? "done" : "waiting", {},
+                     missing ? QString() : tr("Connecting…"));
+
+    const QString server = m_store->meta("server").section('/', 1);
+    if (m_everOpened)
+        list << item(tr("banterd %1 installed").arg(server), "done", m_store->meta("macos").isEmpty() ? QString()
+                                                                                                    : "macOS " + m_store->meta("macos"));
+    else if (missing)
+        list << item(tr("Install banterd"), "failed", {},
+                     tr("%1 has no banterd on its PATH. Install it there, then check again; the README says how.").arg(m_config.host));
+    else
+        list << item(tr("banterd installed"), "next");
+
+    if (m_setupError == "no_db_access")
+        list << item(tr("Read Messages history"), "failed", {},
+                     tr("Give sshd Full Disk Access on %1: System Settings › Privacy & Security › Full Disk Access › sshd-keygen-wrapper.").arg(m_config.host));
+    else if (m_chatsKnown >= 0)
+        list << item(tr("Read Messages history"), "done",
+                     m_chatsMore ? tr("%1+ chats").arg(QLocale().toString(m_chatsKnown)) : tr("%n chats", "", m_chatsKnown));
+    else
+        list << item(tr("Read Messages history"), open ? "waiting" : "next");
+
+    auto capabilityItem = [&](const QString &title, const QString &method, const QString &grantDetail) {
+        if (!open)
+            return item(title, "next");
+        const QString state = capability(method);
+        if (state == "ok")
+            return item(title, "done");
+        if (state == "not_built")
+            return item(title, "next", tr("not built"), tr("banterd doesn't do this yet. Reading and plain messages work without it."));
+        if (state == "no_grant")
+            return item(title, "waiting", tr("waiting"), grantDetail);
+        if (state == "locked")
+            return item(title, "waiting", tr("locked"), tr("Unlock %1's screen.").arg(m_config.host));
+        return item(title, "waiting", tr("waiting"), explainCapability(method));
+    };
+    list << capabilityItem(tr("Send through Messages"), "send.text",
+                           tr("On %1, click OK on “banterd wants to control Messages”. The prompt is waiting there now.").arg(m_config.host));
+    list << capabilityItem(tr("Tapbacks, replies, edits, read"), "react",
+                           tr("Turn on banterd in System Settings › Privacy & Security › Accessibility on %1.").arg(m_config.host));
+    return list;
+}

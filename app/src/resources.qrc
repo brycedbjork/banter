@@ -1,0 +1,19 @@
+<RCC>
+    <qresource prefix="/">
+        <file alias="Main.qml">Main.qml</file>
+        <file alias="ChatSidebar.qml">ChatSidebar.qml</file>
+        <file alias="ContactPhoto.qml">ContactPhoto.qml</file>
+        <file alias="DashedBox.qml">DashedBox.qml</file>
+        <file alias="FirstRunPane.qml">FirstRunPane.qml</file>
+        <file alias="KeyChip.qml">KeyChip.qml</file>
+        <file alias="KeysOverlay.qml">KeysOverlay.qml</file>
+        <file alias="MessageActions.qml">MessageActions.qml</file>
+        <file alias="MessageRow.qml">MessageRow.qml</file>
+        <file alias="QuickReplyWindow.qml">QuickReplyWindow.qml</file>
+        <file alias="SearchPalette.qml">SearchPalette.qml</file>
+        <file alias="StatusBanner.qml">StatusBanner.qml</file>
+        <file alias="ThreadPane.qml">ThreadPane.qml</file>
+        <file alias="banter.svg">../share/banter.svg</file>
+        <file alias="i18n/en.json">i18n/en.json</file>
+    </qresource>
+</RCC>

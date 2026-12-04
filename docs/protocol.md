@@ -4,7 +4,7 @@ The contract between `banter` (the app) and `banterd serve` (the Mac helper). Bo
 
 ## Transport
 
-The app starts `ssh -T -o BatchMode=yes -o ServerAliveInterval=15 <host> banterd serve` as an argv array and talks over its stdin and stdout. stderr is diagnostics only: the app logs it and never parses it.
+The app starts `ssh -T -o BatchMode=yes -o ServerAliveInterval=15 -o ConnectTimeout=10 <host> banterd serve` as an argv array and talks over its stdin and stdout. stderr is diagnostics only: the app logs it and never parses it.
 
 Each line is one JSON-RPC 2.0 object, UTF-8, ending in `\n`. No line may contain a raw newline; JSON escapes them. Lines may be large (an attachment chunk is at most 256 KiB of base64), so readers must not assume a short line.
 

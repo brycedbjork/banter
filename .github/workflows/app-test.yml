@@ -1,0 +1,55 @@
+name: App
+
+on:
+  pull_request:
+    paths: ["app/**", "docs/protocol.md", ".github/workflows/app-test.yml"]
+  push:
+    branches: [main, master]
+    paths: ["app/**", "docs/protocol.md", ".github/workflows/app-test.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Build and test
+    runs-on: ubuntu-latest
+    # The app ships as an Arch package built against Arch's Qt, so it's tested there.
+    container: archlinux:latest
+    defaults:
+      run:
+        shell: bash
+        working-directory: app
+    steps:
+      - name: Install git for the checkout
+        working-directory: .
+        run: pacman -Syu --noconfirm --needed git
+
+      - uses: actions/checkout@v4
+
+      - name: Install the package's dependencies
+        # Once banter's recipe is in omarchy-pkgs, its PKGBUILD is the one list of what the app needs and CI reads it.
+        # Until then, this list stands in for it: Qt, ssh and the portal to run, python for the fake banterd the tests talk to.
+        run: |
+          if curl -fsSL "https://raw.githubusercontent.com/omacom/omarchy-pkgs/master/pkgbuilds/banter/PKGBUILD" -o "$RUNNER_TEMP/PKGBUILD"; then
+            source "$RUNNER_TEMP/PKGBUILD"
+            deps=("${depends[@]}" "${makedepends[@]}" "${checkdepends[@]}")
+          else
+            deps=(qt6-base qt6-declarative qt6-svg qt6-wayland openssh xdg-desktop-portal python ttf-jetbrains-mono)
+          fi
+          pacman -S --noconfirm --needed base-devel cmake dbus "${deps[@]%%[<>=]*}"
+
+      - name: Set up a user and a locale like a desktop's
+        # Root can read any file, so tests about unreadable ones need an ordinary user; and the container generates no locale.
+        working-directory: .
+        run: |
+          useradd -m tester
+          chown -R tester .
+          sed -i 's/^#en_US.UTF-8/en_US.UTF-8/' /etc/locale.gen
+          locale-gen
+
+      - name: Build
+        run: su tester -c bin/build
+
+      - name: Test
+        run: su tester -c 'LANG=en_US.UTF-8 dbus-run-session -- bin/test'

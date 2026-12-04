@@ -65,5 +65,61 @@ final class MediaTests: XCTestCase {
         let props = try XCTUnwrap(CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any])
         XCTAssertEqual(props[kCGImagePropertyPixelWidth] as? Int, 256)
     }
+    func encoded(_ image: CGImage, as type: String) throws -> Data {
+        let out = NSMutableData()
+        let dest = try XCTUnwrap(CGImageDestinationCreateWithData(out as CFMutableData, type as CFString, 1, nil))
+        CGImageDestinationAddImage(dest, image, nil)
+        XCTAssertTrue(CGImageDestinationFinalize(dest))
+        return out as Data
+    }
+
+    func decodedRGBA(_ data: Data) throws -> RGBAImage {
+        let src = try XCTUnwrap(CGImageSourceCreateWithData(data as CFData, nil))
+        let props = try XCTUnwrap(CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any])
+        let w = try XCTUnwrap(props[kCGImagePropertyPixelWidth] as? Int)
+        return try XCTUnwrap(Media.rgba(PhotoSource(data: data), maxPixels: w))
+    }
+
+    /// A shared "Name and Photo" image: a flat disc with a dot, transparent outside.
+    func testCircularPNGPhotoBecomesAFilledSquare() throws {
+        let ctx = try XCTUnwrap(CGContext(data: nil, width: 400, height: 400, bitsPerComponent: 8, bytesPerRow: 0,
+                                          space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        ctx.setFillColor(CGColor(red: 0.3, green: 0.6, blue: 0.4, alpha: 1))
+        ctx.fillEllipse(in: CGRect(x: 0, y: 0, width: 400, height: 400))
+        ctx.setFillColor(CGColor(red: 0.95, green: 0.85, blue: 0.2, alpha: 1))
+        ctx.fillEllipse(in: CGRect(x: 150, y: 150, width: 100, height: 100))
+        let png = try encoded(try XCTUnwrap(ctx.makeImage()), as: "public.png")
+
+        let out = try Media.squarePhoto([PhotoSource(data: png)], maxPixels: 256)
+        XCTAssertEqual(imageMime(out), "image/jpeg")
+        let img = try decodedRGBA(out)
+        XCTAssertEqual(img.width, 256)
+        let ring = img[128, 12]   // just inside the disc, in whatever colour space the JPEG ended up in
+        XCTAssertGreaterThan(ring.g, ring.r + 40)
+        for p in [img[0, 0], img[255, 0], img[0, 255], img[255, 255]] { XCTAssertLessThan(p.distance(ring), 8) }
+        XCTAssertFalse(PhotoSquare.hasCircleCorners(img))
+    }
+
+    /// AddressBook's original with its crop rect, origin at the bottom left, is used when the
+    /// thumbnail is a circle.
+    func testCropRectPicksTheSquareFromTheOriginal() throws {
+        let ctx = try XCTUnwrap(CGContext(data: nil, width: 200, height: 300, bitsPerComponent: 8, bytesPerRow: 0,
+                                          space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        ctx.setFillColor(CGColor(red: 1, green: 0, blue: 0, alpha: 1))     // CG's origin is the bottom left too
+        ctx.fill(CGRect(x: 0, y: 0, width: 200, height: 100))
+        ctx.setFillColor(CGColor(red: 0, green: 0, blue: 1, alpha: 1))
+        ctx.fill(CGRect(x: 0, y: 100, width: 200, height: 200))
+        let original = try encoded(try XCTUnwrap(ctx.makeImage()), as: "public.png")
+        let circle = try encoded(try XCTUnwrap({
+            let c = CGContext(data: nil, width: 100, height: 100, bitsPerComponent: 8, bytesPerRow: 0,
+                              space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+            c.setFillColor(CGColor(red: 0, green: 0, blue: 1, alpha: 1))
+            c.fillEllipse(in: CGRect(x: 0, y: 0, width: 100, height: 100))
+            return c.makeImage()
+        }()), as: "public.png")
+        let out = try decodedRGBA(try Media.squarePhoto([PhotoSource(data: circle), PhotoSource(data: original, crop: (0, 0, 100, 100))], maxPixels: 64))
+        // The crop is the bottom 100 px of the original: red, edge to edge.
+        for p in [out[0, 0], out[63, 63], out[32, 32]] { XCTAssertGreaterThan(p.r, 180); XCTAssertLessThan(p.b, 90) }
+    }
 }
 #endif

@@ -43,7 +43,7 @@ Times are ISO 8601 UTC strings (`2026-12-04T22:16:03.120Z`). chat.db stores nano
 // Chat
 {
   "chat": "iMessage;-;maya.okafor@icloud.com",
-  "service": "iMessage",            // iMessage | SMS | RCS
+  "service": "iMessage",            // iMessage | SMS | RCS: what the chat is on now (below)
   "is_group": false,
   "name": "Maya Okafor",            // display name: group name, or the contact's name, or the formatted handle
   "participants": [{ "handle": "maya.okafor@icloud.com", "contact_id": "ABC…", "name": "Maya Okafor", "photo_hash": "9f2c…" }],
@@ -75,7 +75,9 @@ Times are ISO 8601 UTC strings (`2026-12-04T22:16:03.120Z`). chat.db stores nano
   "thread_reply_count": 2,
   "reactions": [{ "kind": "love", "emoji": null, "part": 0, "from_me": true, "sender": { … }, "at": "…" }],
   "kind": "message" | "group_event" | "unsent_notice",
-  "group_event": null | { "type": "renamed" | "added" | "removed" | "left" | "photo_changed", "text": "Jonah named the conversation “Tahoe crew”" }
+  "group_event": null | { "type": "renamed" | "added" | "removed" | "left" | "photo_changed", "text": "Jonah named the conversation “Tahoe crew”" },
+  "link_preview": null | { "url": "https://example.com/trail-guide", "title": "Trail guide" | null, "site": "Example Trails" | null,
+                           "summary": "…" | null, "image": "<attachment guid>" | null, "icon": "<attachment guid>" | null }
 }
 // reaction kinds: love, like, dislike, laugh, emphasize, question, emoji (with "emoji"), sticker
 // mentions: [{ "handle": "…", "offset": 0, "length": 4 }], links: [{ "url": "https://…", "offset": 10, "length": 21 }]
@@ -86,6 +88,10 @@ Times are ISO 8601 UTC strings (`2026-12-04T22:16:03.120Z`). chat.db stores nano
   "size": 2412331, "width": 4032, "height": 3024, "duration": null,
   "is_sticker": false, "is_voice": false, "available": true }   // available false: not downloaded to the Mac yet
 ```
+
+A chat's `service` is the service of its recent messages, not chat.db's `service_name` (which keeps whatever the chat started on, so a chat that once fell back to SMS stays "SMS" there): the service of our newest message among the chat's last 20, else of the newest message, else `service_name`. A message's own `service` is the one it went over.
+
+`link_preview` is the rich link Messages made for a message with a URL (`balloon_bundle_id` `com.apple.messages.URLBalloonProvider`, decoded from `payload_data`): its title, site name (or the URL's host), summary, and its image and icon as attachment guids for `attachment.get` (`thumb` works for both). `image` and `icon` are null when Messages never fetched them or the files are gone from the Mac, and the whole field is null while Messages is still fetching the preview. The `.pluginPayloadAttachment` files that carry the image and icon are not listed in `parts`.
 
 Reaction rows (`associated_message_type` 2000–2007 and 3000–3007) are never sent as messages: `banterd` folds them into their target's `reactions`, and removes a reaction when its 300x row arrives. Rows Messages keeps for its own bookkeeping (`item_type` 4, 5 and 6: location shares, FaceTime and similar notices) are not sent either.
 
@@ -125,7 +131,7 @@ The app calls again with the next offset until `done`. `jpeg` converts HEIC and 
 ### `contact.photo`
 `{ "contact_id": "…" | null, "chat": "…" | null, "size": "thumb" | "full", "known_hash": "…" | null }` → `{ "status": "ok", "hash": "…", "mime": "image/jpeg", "data": "<base64>" }` or `{ "status": "unchanged" }` or `{ "status": "none" }`
 
-With `chat`, returns the group photo. The app draws initials on `none`. `hash` names the photo, not the bytes: it is the same for `thumb` and `full` and equals `photo_hash` on participants and senders, so the app can tell from a `contacts.changed` event which photos to fetch again. `thumb` is a JPEG at most 256 px on its long side.
+With `chat`, returns the group photo. The app draws initials on `none`. Photos are always square and opaque: AddressBook's thumbnail, else its original cropped by its crop rect; a photo that is a circle (a shared "Name and Photo" image, a Memoji, a monogram) has the ring's colour carried out to the corners, or, for a photo, is zoomed to the square inside the circle. `hash` names the photo, not the bytes: it is the same for `thumb` and `full` and equals `photo_hash` on participants and senders, so the app can tell from a `contacts.changed` event which photos to fetch again. `thumb` is a JPEG at most 256 px on a side. When the way `banterd` draws photos changes, so do the hashes, and apps fetch them again.
 
 ## Writes
 

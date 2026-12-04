@@ -258,27 +258,38 @@ public final class Server {
     func contactPhoto(_ p: JSON) throws -> JSON {
         let size = p["size"]?.string ?? "thumb"
         let known = p["known_hash"]?.string
+        let photoSize: ContactBook.PhotoSize = size == "full" ? .full : .thumb
         var data: Data?
+        var sources: [PhotoSource] = []
         var hash: String?
+        func load(_ c: Contact) {
+            hash = c.photoHash
+            if hash != nil, hash != known {
+                data = contacts.photo(id: c.id, size: photoSize)
+                sources = contacts.photoSources(id: c.id)
+            }
+        }
         if let chat = p["chat"]?.string {
-            if let (d, h) = try store().groupPhoto(chat: chat) { data = d; hash = h }
+            if let (d, h) = try store().groupPhoto(chat: chat) { data = d; hash = h; sources = [PhotoSource(data: d)] }
             else if let s = try? store(), let row = try s.chatRow(guid: chat), row.style != 43,
                     let h = try s.participants(chatRowID: row.rowid).first, let c = contacts.contact(forHandle: h) {
-                hash = c.photoHash
-                if hash != nil, hash != known { data = contacts.photo(id: c.id, size: size == "full" ? .full : .thumb) }
+                load(c)
             }
         } else if let cid = p["contact_id"]?.string {
             if cid.hasPrefix("handle:") { return .object([("status", .string("none"))]) }
             guard let c = contacts.contact(id: cid) else { throw BanterError.notFound("no contact \(cid)") }
-            hash = c.photoHash
-            if hash != nil, hash != known { data = contacts.photo(id: c.id, size: size == "full" ? .full : .thumb) }
+            load(c)
         } else {
             throw BanterError.bad("contact_id or chat is required")
         }
         guard let h = hash else { return .object([("status", .string("none"))]) }
         if h == known { return .object([("status", .string("unchanged"))]) }
         guard var d = data else { return .object([("status", .string("none"))]) }
-        if size == "thumb" || imageMime(d) != "image/jpeg" {
+        // Square, filling any circle out to the corners (PhotoSquare); where that can't run
+        // (no ImageIO, or an image it can't read), the photo as it is.
+        if let square = try? Media.squarePhoto(sources, maxPixels: size == "thumb" ? 256 : nil) {
+            d = square
+        } else if size == "thumb" || imageMime(d) != "image/jpeg" {
             d = (try? Media.jpeg(fromData: d, maxPixels: size == "thumb" ? 256 : nil)) ?? d
         }
         return .object([("status", .string("ok")), ("hash", .string(h)), ("mime", .string(imageMime(d))), ("data", .string(d.base64EncodedString()))])

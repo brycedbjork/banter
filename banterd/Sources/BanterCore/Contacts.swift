@@ -97,7 +97,7 @@ public final class ContactBook {
                         let head = r.data("THUMBHEAD") ?? Data()
                         hash = String(SHA256.hex(head + Data("\(r.int("THUMBLEN") ?? 0):\(r.int("IMAGELEN") ?? 0)".utf8)).prefix(32))
                     }
-                    list.append(Contact(id: uid, name: name, handles: handles[pk] ?? [], photoHash: hash, source: source, pk: pk, dbPath: path))
+                    list.append(Contact(id: uid, name: name, handles: handles[pk] ?? [], photoHash: hash.map(photoHashVersion), source: source, pk: pk, dbPath: path))
                 }
             } catch {
                 loadError = "\(error)"
@@ -174,6 +174,21 @@ public final class ContactBook {
         return nil
     }
 
+    /// Every image AddressBook holds for the person, best first: the thumbnail (already cropped
+    /// square), then the original with its crop rect. Media.squarePhoto picks among them.
+    public func photoSources(id: String) -> [PhotoSource] {
+        guard let c = contact(id: id), let db = try? SQLiteDB(readOnlyPath: c.dbPath) else { return [] }
+        let cols = db.tableColumns("ZABCDRECORD")
+        let crop = cols.contains("ZCROPRECT") ? "ZCROPRECT" : "NULL AS ZCROPRECT"
+        var out: [PhotoSource] = []
+        for column in ["ZTHUMBNAILIMAGEDATA", "ZIMAGEDATA"] where cols.contains(column) {
+            guard let row = try? db.query("SELECT \(column) AS IMG, \(crop) FROM ZABCDRECORD WHERE Z_PK = ?", [.int(c.pk)]).first,
+                  let blob = row.data("IMG"), !blob.isEmpty, let d = Self.resolveImage(blob, source: c.source) else { continue }
+            out.append(PhotoSource(data: d, crop: column == "ZIMAGEDATA" ? PhotoSource.parseCrop(row.string("ZCROPRECT")) : nil))
+        }
+        return out
+    }
+
     static func resolveImage(_ blob: Data, source: String) -> Data? {
         let bytes = [UInt8](blob)
         switch bytes.first {
@@ -190,6 +205,10 @@ public final class ContactBook {
         }
     }
 }
+
+/// A photo hash names the picture banterd serves, so it changes when the way banterd draws photos
+/// does: apps then fetch them again instead of keeping the old ones (v2: circles squared).
+func photoHashVersion(_ h: String) -> String { String(SHA256.hex("photo-v2|" + h).prefix(32)) }
 
 func fold(_ s: String) -> String {
     s.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: nil)

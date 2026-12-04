@@ -93,7 +93,7 @@ int main(int argc, char *argv[]) {
         size = QSize(620, 1000);
     else if (scenario != "main")
         size = QSize(900, 620);
-    if (scenario == "quickreply")
+    if (scenario == "quickreply" || scenario == "links")
         size = QSize(1270, 1000);
     if (parser.isSet(sizeOption)) {
         const QStringList wh = parser.value(sizeOption).split('x');
@@ -156,6 +156,8 @@ int main(int argc, char *argv[]) {
             QMetaObject::invokeMethod(thread, "doAction", Q_ARG(QVariant, "reply"), Q_ARG(QVariant, QVariant()));
             typeText(window, "then I'm bringing the good speaker");
         }
+    } else if (scenario == "links") {
+        open("iMessage;+;climb");
     } else if (scenario == "actions") {
         open(maya);
         pick("leaving at 6:30 tonight, I'll pick you up");

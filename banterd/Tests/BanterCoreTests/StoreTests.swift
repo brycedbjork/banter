@@ -20,7 +20,7 @@ final class StoreTests: XCTestCase {
         XCTAssertEqual(ada["name"]?.string, "Ada Example")
         XCTAssertEqual(ada["unread"]?.int, 2)
         XCTAssertEqual(ada["photo"]?["kind"]?.string, "contact")
-        XCTAssertEqual(ada["photo"]?["hash"]?.string, String(repeating: "ab", count: 16))
+        XCTAssertEqual(ada["photo"]?["hash"]?.string, photoHashVersion(String(repeating: "ab", count: 16)))
         XCTAssertEqual(ada["last_message"]?["parts"]?[0]?["text"]?.string, "again")
         XCTAssertEqual(ada["participants"]?[0]?["contact_id"]?.string?.hasSuffix(":ABPerson"), true)
         // Paging by time continues where the first page ended.

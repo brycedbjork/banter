@@ -70,7 +70,7 @@ public final class Writes {
         guard let row = try store.chatRow(guid: chat) else { throw BanterError.notFound("no chat \(chat)") }
         let handles = try store.participants(chatRowID: row.rowid)
         let t = ChatTarget(guid: row.guid, identifier: row.identifier ?? "", isGroup: row.style == 43,
-                           service: row.service ?? "iMessage", handles: handles)
+                           service: try store.service(of: row), handles: handles)
         return (t, row.rowid)
     }
 

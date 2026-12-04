@@ -76,6 +76,17 @@ WALL_SVG = (
     '<circle cx="210" cy="90" r="10" fill="#f0ad4e"/><circle cx="120" cy="130" r="8" fill="#5cb85c"/>'
     '<circle cx="250" cy="170" r="9" fill="#9b59b6"/><circle cx="180" cy="200" r="8" fill="#d9534f"/></svg>').encode()
 
+TRAIL_SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 382 200" width="764" height="400">'
+    '<rect width="382" height="200" fill="#c8d6c0"/><circle cx="300" cy="52" r="22" fill="#f3e1a6"/>'
+    '<path d="M0 150 L90 70 L150 118 L230 46 L320 122 L382 92 L382 200 L0 200Z" fill="#587a5c"/>'
+    '<path d="M0 176 Q120 150 200 166 T382 160 L382 200 L0 200Z" fill="#3f5e45"/>'
+    '<path d="M60 200 Q130 170 170 150 Q205 132 236 120" stroke="#e9dcc4" stroke-width="5" fill="none" stroke-dasharray="10 7"/></svg>').encode()
+
+TRAIL_ICON_SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="64" height="64">'
+    '<rect width="32" height="32" fill="#3f5e45"/><path d="M5 24 L13 12 L18 19 L22 14 L28 24Z" fill="#e9dcc4"/></svg>').encode()
+
 
 def iso(t):
     return t.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
@@ -470,7 +481,7 @@ def seed(now):
              "service": c["service"], "sent": iso(when), "delivered": iso(when) if from_me else None, "read": None,
              "parts": [{"index": 0, "kind": "text", "text": text, "mentions": [], "links": []}] if text else [],
              "edits": [], "unsent_parts": [], "reply_to": None, "thread_reply_count": 0, "reactions": [],
-             "kind": "message", "group_event": None}
+             "kind": "message", "group_event": None, "link_preview": None}
         m.update(extra)
         s["messages"][m["guid"]] = m
         return m
@@ -527,6 +538,16 @@ def seed(now):
         reply_to={"guid": leaving["guid"], "part": 0}, thread_reply_count=2)
     msg(maya, at(14, 15), True, None, kind="unsent_notice")
     msg(maya, now - dt.timedelta(seconds=50), True, "7 works. I'll grab coffee on the way", read=iso(now - dt.timedelta(seconds=30)))
+
+    # Links with Messages' previews: one with an image and icon, one Messages has no image for.
+    s["blobs"]["att-trail"] = {"mime": "image/svg+xml", "data": base64.b64encode(TRAIL_SVG).decode()}
+    s["blobs"]["att-trail-icon"] = {"mime": "image/svg+xml", "data": base64.b64encode(TRAIL_ICON_SVG).decode()}
+    msg("iMessage;+;climb", at(19, 34, 1), False, "https://trails.example.com/ridge-loop", "sam",
+        link_preview={"url": "https://trails.example.com/ridge-loop", "title": "Ridge Loop: 9 miles, two lakes, one long climb",
+                      "site": "Example Trails", "summary": None, "image": "att-trail", "icon": "att-trail-icon"})
+    msg("iMessage;+;climb", at(19, 36, 1), True, "parking's here https://parks.example.org/north-lot",
+        link_preview={"url": "https://parks.example.org/north-lot", "title": "North Lot · Example State Park",
+                      "site": "parks.example.org", "summary": None, "image": None, "icon": None})
     return s
 
 

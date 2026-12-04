@@ -856,6 +856,37 @@ private slots:
         QVERIFY(!actions.value("canEdit").toBool());
     }
 
+    void explainsAMissingGrantWithoutHolding() {
+        // Rich actions need Accessibility on the Mac. Until someone turns it
+        // on there, banter says so rather than holding them forever.
+        FakeMac mac;
+        Backend backend(mac.config({"--caps", R"({"send.text":"ok","react":"no_grant","reply":"no_grant","edit":"no_grant","unsend":"no_grant","chat.markRead":"no_grant","typing.set":"no_grant"})"}));
+        backend.notifier()->setEnabled(false);
+        backend.start();
+        QVERIFY(waitLive(backend));
+        QVERIFY(backend.needsAccessibility());
+        QVERIFY(!backend.locked());
+        backend.openChat(Maya);
+        QTRY_VERIFY(backend.store()->messageCount(Maya) > 0);
+        const QString guid = backend.store()->messages(Maya, 1).first().value("guid").toString();
+        QVERIFY(backend.react(guid, 0, "love").contains("Accessibility"));
+        QVERIFY(!backend.sendReply(guid, 0, "sure").isEmpty());
+        QVERIFY(!backend.markRead(Maya).isEmpty());
+        QCOMPARE(backend.store()->outbox().size(), 0);
+        QCOMPARE(backend.heldCount(), 0);
+        const QVariantMap actions = backend.messageActions(guid);
+        QVERIFY(!actions.value("reactAvailable").toBool());
+        QVERIFY(!actions.value("replyAvailable").toBool());
+        QVERIFY(actions.value("reactNote").toString().contains("Accessibility"));
+        // Plain messages still go.
+        backend.sendText("on my way");
+        QTRY_COMPARE_WITH_TIMEOUT(mac.serverMessagesWithText("on my way"), 1, 10000);
+        // Once granted, the actions are back.
+        mac.inject({{"cmd", "capabilities"}, {"capabilities", QJsonObject{{"send.text", "ok"}, {"react", "ok"}, {"reply", "ok"}, {"chat.markRead", "ok"}}}});
+        QTRY_VERIFY(!backend.needsAccessibility());
+        QVERIFY(backend.messageActions(guid).value("reactAvailable").toBool());
+    }
+
     void editAndUnsendFollowMessagesWindows() {
         FakeMac mac;
         Backend backend(mac.config());

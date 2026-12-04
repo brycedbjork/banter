@@ -233,5 +233,9 @@
   "↵ quit anyway · esc stay": "↵ quit anyway · esc stay",
   "↵ retry": "↵ retry",
   "↵ send": "↵ send",
-  "⇧↵ new line": "⇧↵ new line"
+  "⇧↵ new line": "⇧↵ new line",
+  "Needs Accessibility for banterd on %1: System Settings › Privacy & Security › Accessibility.": "Needs Accessibility for banterd on %1: System Settings › Privacy & Security › Accessibility.",
+  "SETUP": "SETUP",
+  "Tapbacks, replies, edits, unsends and mark-as-read need Accessibility on %1.": "Tapbacks, replies, edits, unsends and mark-as-read need Accessibility on %1.",
+  "Turn on banterd in System Settings › Privacy & Security › Accessibility there. Reading and plain messages work now.": "Turn on banterd in System Settings › Privacy & Security › Accessibility there. Reading and plain messages work now."
 }

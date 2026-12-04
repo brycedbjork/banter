@@ -3,7 +3,7 @@ import QtQuick.Layouts
 
 // What can be done to the picked message: tapbacks on 1–6 above it, and
 // reply, edit, unsend and copy below, each saying when the Mac can't do it
-// (held while locked, or not built yet) and how much of Messages' edit and
+// (held while locked, waiting on a grant at the Mac, or not built yet) and how much of Messages' edit and
 // unsend windows is left.
 Item {
     id: menu
@@ -21,7 +21,7 @@ Item {
     readonly property real anchorW: anchorItem ? anchorItem.width : 0
     readonly property real anchorH: anchorItem ? anchorItem.height : 0
     readonly property bool reactOk: actions.react === "ok"
-    readonly property bool reactBuilt: actions.react !== "not_built"
+    readonly property bool reactAvailable: actions.reactAvailable === true
 
     function alignX(w) {
         const x = fromMe ? anchorX + anchorW - w : anchorX
@@ -37,7 +37,7 @@ Item {
         color: theme.raised
         border.color: theme.line
         radius: Math.min(4, theme.radius)
-        opacity: menu.reactBuilt ? 1 : 0.55
+        opacity: menu.reactAvailable ? 1 : 0.55
 
         Row {
             id: tapRow
@@ -148,7 +148,7 @@ Item {
             ActionRow {
                 key: "r"; label: qsTr("Reply in thread"); action: "reply"
                 note: menu.actions.replyNote || ""
-                available: menu.actions.reply !== "not_built"
+                available: menu.actions.replyAvailable === true
             }
             ActionRow {
                 visible: menu.actions.showEdit === true

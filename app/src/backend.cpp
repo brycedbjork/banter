@@ -377,6 +377,17 @@ QString Backend::capability(const QString &method) const {
     return state.isEmpty() ? "not_built" : state;
 }
 
+bool Backend::refuses(const QString &method) const {
+    // Neither comes back by itself: a missing grant waits on someone at the
+    // Mac, so holding the action here would only pretend it will go.
+    const QString state = capability(method);
+    return state == "not_built" || state == "no_grant";
+}
+
+bool Backend::needsAccessibility() const {
+    return capability("react") == "no_grant";
+}
+
 QString Backend::explainCapability(const QString &method) const {
     const QString state = capability(method);
     if (state == "ok")
@@ -386,7 +397,9 @@ QString Backend::explainCapability(const QString &method) const {
     if (state == "locked")
         return tr("%1's screen is locked. Held here until it's unlocked.").arg(m_config.host);
     if (state == "no_grant")
-        return tr("banterd isn't allowed to control Messages on %1 yet.").arg(m_config.host);
+        return method.startsWith("send.")
+            ? tr("banterd isn't allowed to control Messages on %1 yet.").arg(m_config.host)
+            : tr("Needs Accessibility for banterd on %1: System Settings › Privacy & Security › Accessibility.").arg(m_config.host);
     if (state == "messages_down")
         return tr("Messages isn't running on %1.").arg(m_config.host);
     if (state == "agent_down")
@@ -926,7 +939,7 @@ void Backend::setWindowActive(bool active) {
 
 QString Backend::enqueue(const QString &method, const QString &chat, const QJsonObject &params, const QString &) {
     const QString state = capability(method);
-    if (state == "not_built")
+    if (refuses(method))
         return explainCapability(method);
     OutboxItem item;
     item.clientId = QUuid::createUuid().toString(QUuid::WithoutBraces);
@@ -949,7 +962,7 @@ void Backend::pump() {
         if (item.state == "failed")
             continue;
         const QString state = capability(item.method);
-        if (state == "not_built") {
+        if (refuses(item.method)) {
             m_store->updateOutbox(item.clientId, "failed", explainCapability(item.method));
             continue;
         }
@@ -1131,7 +1144,7 @@ QString Backend::unsend(const QString &guid, int part) {
 QString Backend::markRead(const QString &chat) {
     if (chat.isEmpty())
         return {};
-    if (capability("chat.markRead") == "not_built")
+    if (refuses("chat.markRead"))
         return explainCapability("chat.markRead");
     // One owed mark-as-read per chat is enough.
     for (const OutboxItem &item : m_store->outbox(chat))
@@ -1250,21 +1263,23 @@ QVariantMap Backend::messageActions(const QString &guid) const {
     result["fromMe"] = fromMe;
     result["myReaction"] = myReaction;
     result["react"] = capability("react");
+    result["reactAvailable"] = !refuses("react");
     result["reactNote"] = note("react");
     result["reply"] = capability("reply");
+    result["replyAvailable"] = !refuses("reply");
     result["replyNote"] = note("reply");
     const bool canEdit = fromMe && !text.isEmpty() && editLeft > 0 && editsLeft > 0;
-    result["canEdit"] = canEdit && capability("edit") != "not_built";
+    result["canEdit"] = canEdit && !refuses("edit");
     result["showEdit"] = fromMe && !text.isEmpty();
     result["editNote"] = !canEdit ? (editsLeft <= 0 ? tr("no edits left") : tr("15 minutes have passed"))
-        : capability("edit") == "not_built" ? explainCapability("edit")
+        : refuses("edit") ? explainCapability("edit")
         : tr("%1 min left · %n edits left", "", editsLeft).arg((editLeft + 59) / 60);
     result["editWhyNot"] = !canEdit ? tr("Messages allows edits for 15 minutes, 5 times.") : explainCapability("edit");
     const bool canUnsend = fromMe && unsendLeft > 0;
-    result["canUnsend"] = canUnsend && capability("unsend") != "not_built";
+    result["canUnsend"] = canUnsend && !refuses("unsend");
     result["showUnsend"] = fromMe;
     result["unsendNote"] = !canUnsend ? tr("2 minutes have passed")
-        : capability("unsend") == "not_built" ? explainCapability("unsend")
+        : refuses("unsend") ? explainCapability("unsend")
         : tr("%1 left").arg(durationText(double(unsendLeft)));
     result["unsendWhyNot"] = !canUnsend ? tr("Messages allows unsending for 2 minutes.") : explainCapability("unsend");
     QStringList receipt;
@@ -1447,9 +1462,9 @@ void Backend::notifyIncoming(const QJsonObject &message) {
                                                               sender.value("photo_hash").toString()));
     note.image = photo;
     note.actions = QStringList{"default", tr("Open"), "reply", tr("Reply")};
-    if (capability("react") != "not_built")
+    if (!refuses("react"))
         note.actions << "like" << "👍";
-    if (capability("chat.markRead") != "not_built")
+    if (!refuses("chat.markRead"))
         note.actions << "read" << tr("Mark read");
     m_notifier->show(note);
 }

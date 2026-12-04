@@ -30,6 +30,7 @@ class Backend : public QObject {
     Q_PROPERTY(QString lastSynced READ lastSynced NOTIFY connectionChanged)
     Q_PROPERTY(QVariantMap capabilities READ capabilities NOTIFY capabilitiesChanged)
     Q_PROPERTY(bool locked READ locked NOTIFY capabilitiesChanged)
+    Q_PROPERTY(bool needsAccessibility READ needsAccessibility NOTIFY capabilitiesChanged)
     Q_PROPERTY(QObject *chats READ chats CONSTANT)
     Q_PROPERTY(QObject *thread READ thread CONSTANT)
     Q_PROPERTY(QString currentChat READ currentChat NOTIFY currentChatChanged)
@@ -66,6 +67,7 @@ public:
     QString lastSynced() const;
     QVariantMap capabilities() const { return m_capabilities; }
     bool locked() const;
+    bool needsAccessibility() const;
     QObject *chats() const;
     QObject *thread() const;
     RowsModel *chatModel() const { return m_chatModel; }
@@ -122,6 +124,8 @@ public:
     Q_INVOKABLE QString capability(const QString &method) const;
     // Why a capability state stops an action, in a sentence.
     Q_INVOKABLE QString explainCapability(const QString &method) const;
+    // not_built or no_grant: the action is explained, never queued or held.
+    bool refuses(const QString &method) const;
     // The actions open on one message: tapback, reply, edit and unsend with
     // what's left of Messages' time windows, and its receipts.
     Q_INVOKABLE QVariantMap messageActions(const QString &guid) const;

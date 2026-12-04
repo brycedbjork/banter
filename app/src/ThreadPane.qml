@@ -83,7 +83,7 @@ Rectangle {
             error = backend.react(row.guid, row.part, argument)
             if (!error) focusComposer()
         } else if (action === "reply") {
-            if (a.reply === "not_built") { error = backend.explainCapability("reply") }
+            if (!a.replyAvailable) { error = backend.explainCapability("reply") }
             else {
                 editing = null
                 replyTo = { guid: row.guid, part: row.part, text: row.text || (row.attachments.length ? qsTr("Photo") : ""),
@@ -223,6 +223,15 @@ Rectangle {
             title: qsTr("%1's screen is locked. Messages still arrive and plain messages still send.").arg(backend.host)
             detail: qsTr("Tapbacks, replies, edits, unsends and mark-as-read are held here until it's unlocked.")
             side: backend.heldCount > 0 ? qsTr("%n held", "", backend.heldCount) : ""
+        }
+        StatusBanner {
+            Layout.fillWidth: true
+            visible: backend.connectionState === "live" && !backend.locked && backend.needsAccessibility
+            label: qsTr("SETUP")
+            labelColor: theme.accent
+            background: theme.side
+            title: qsTr("Tapbacks, replies, edits, unsends and mark-as-read need Accessibility on %1.").arg(backend.host)
+            detail: qsTr("Turn on banterd in System Settings › Privacy & Security › Accessibility there. Reading and plain messages work now.")
         }
         StatusBanner {
             Layout.fillWidth: true

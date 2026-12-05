@@ -53,6 +53,27 @@ final class FeedTests: XCTestCase {
         XCTAssertGreaterThan(feed.cursor.rowid, start.rowid)
     }
 
+    func testHiddenRowsNeverChangeAsMessages() throws {
+        let f = try Fixture()
+        let c = try f.standardCast()
+        let photo = try f.message(c.adaChat, .init(text: "here it is", fromMe: true))
+        var clock = AppleTime.chatDBValue(from: f.nextDate) + 1_000_000_000
+        let feed = try ChangeFeed(store: try f.store(), now: { clock })
+        let tap = try f.message(c.adaChat, .init(text: "Loved “here it is”", sender: c.ada, assocGUID: "p:0/\(photo.guid)", assocType: 2000))
+        let fallback = try f.message(c.adaChat, .init(text: "Liked “here it is”", sender: c.ada))
+        _ = try feed.scan()
+
+        // Delivered and read receipts on the tapback and the folded fallback: nothing to send.
+        clock += 10_000_000_000
+        for row in [tap.rowid, fallback.rowid] {
+            _ = try f.db.query("UPDATE message SET date_delivered = ?, is_delivered = 1, date_read = ?, is_read = 1 WHERE ROWID = ?",
+                               [.int(clock - 1_000_000_000), .int(clock - 1_000_000_000), .int(row)])
+        }
+        let ev = try feed.scan()
+        XCTAssertFalse(ev.contains { if case .changed(_, let g, _, _) = $0.0 { return g == tap.guid || g == fallback.guid }; return false })
+        XCTAssertFalse(ev.contains { if case .added = $0.0 { return true }; return false })
+    }
+
     func testReplayAfterReconnect() throws {
         let f = try Fixture()
         let c = try f.standardCast()

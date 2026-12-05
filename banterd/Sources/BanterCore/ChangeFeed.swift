@@ -96,6 +96,17 @@ public final class ChangeFeed {
         return false
     }
 
+    /// Rows banter never shows as messages: tapbacks, Messages' bookkeeping rows (item_type 4+),
+    /// and text-fallback tapbacks that fold onto a message. Their receipts and other date changes
+    /// are never sent as message.changed, or the app would mirror them as messages.
+    func isHidden(_ r: Row, rowid id: Int64) throws -> Bool {
+        let amt = r.int("amt") ?? 0
+        if Reactions.isReaction(amt) { return true }
+        if ![0, 1, 2, 3].contains(r.int("it") ?? 0) { return true }
+        if amt == 0, let t = r.string("txt"), FallbackReactions.parse(t) != nil, try store.fallbackTarget(rowid: id) != nil { return true }
+        return false
+    }
+
     /// Live scan: everything since the current cursor. Returns events and advances the cursor.
     public func scan(datesForAllRows: Bool = false) throws -> [(ChangeEvent, Cursor)] {
         let scanStart = nowMac() - 2_000_000_000 // two seconds of slack for writes in flight
@@ -112,6 +123,7 @@ public final class ChangeFeed {
         params.insert(.int(datesForAllRows ? prev.rowid : prev.rowid - Self.window), at: 0)
         for r in try store.db.query(fingerprintSQL(where: "m.ROWID <= ? AND (\(dateConds.joined(separator: " OR ")))"), params) {
             guard let id = r.int("rowid"), let guid = r.string("guid"), let chat = r.string("chat_guid") else { continue }
+            if try isHidden(r, rowid: id) { continue }
             let what = (r.int("de") ?? 0) > prev.macTime ? "edit" : "receipt"
             if touched.insert(guid).inserted {
                 events.append((.changed(chat: chat, guid: guid, rowid: id, what: what), prev))
@@ -125,6 +137,7 @@ public final class ChangeFeed {
             let old = fingerprints[id]
             fingerprints[id] = fp
             guard let old, old != fp, let chat = r.string("chat_guid") else { continue }
+            if try isHidden(r, rowid: id) { continue }
             let what = Self.classify(old: old, new: fp)
             if touched.insert(guid).inserted {
                 events.append((.changed(chat: chat, guid: guid, rowid: id, what: what), prev))

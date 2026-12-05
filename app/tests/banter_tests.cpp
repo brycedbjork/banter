@@ -957,6 +957,38 @@ private slots:
         QTRY_VERIFY(lastRow(backend.threadModel()).value("edited").toBool());
     }
 
+    void photosAndVideosShowWithoutACaption() {
+        FakeMac mac;
+        Backend backend(mac.config());
+        backend.notifier()->setEnabled(false);
+        backend.start();
+        QVERIFY(waitLive(backend));
+        auto attachmentNamed = [&](const QString &name) {
+            for (int i = 0; i < backend.threadModel()->rowCount(); ++i)
+                for (const QVariant &a : backend.threadModel()->get(i).value("attachments").toList())
+                    if (a.toMap().value("name") == name)
+                        return a.toMap();
+            return QVariantMap();
+        };
+        backend.openChat(Maya);
+        QTRY_VERIFY_WITH_TIMEOUT(!attachmentNamed("IMG_4417.HEIC").isEmpty(), 10000);
+        QVariantMap photo = attachmentNamed("IMG_4417.HEIC");
+        QVERIFY(photo.value("image").toBool());
+        QCOMPARE(photo.value("caption").toString(), QString());
+
+        backend.openChat("iMessage;+;climb");
+        QTRY_VERIFY_WITH_TIMEOUT(!attachmentNamed("ridge-permit.pdf").isEmpty(), 10000);
+        const QVariantMap clip = attachmentNamed("C4D0F00D-5EED-4A11-B0B0-0000000000AA.mov");
+        QVERIFY(clip.value("image").toBool());
+        QVERIFY(clip.value("video").toBool());
+        QCOMPARE(clip.value("caption").toString(), QString());
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.cache()->attachment("att-ridge-clip", "thumb").isEmpty(), 10000);
+        const QVariantMap pdf = attachmentNamed("ridge-permit.pdf");
+        QVERIFY(!pdf.value("image").toBool());
+        QCOMPARE(pdf.value("label").toString(), QString("ridge-permit.pdf"));
+        QVERIFY(pdf.value("caption").toString().contains("KB"));
+    }
+
     void downloadsAndChecksAttachments() {
         FakeMac mac;
         Backend backend(mac.config());

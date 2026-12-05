@@ -116,10 +116,23 @@ Item {
                         fillMode: Image.PreserveAspectCrop
                         asynchronous: true
                     }
+                    Rectangle {
+                        visible: attachment.modelData.video && !!attachment.modelData.thumb
+                        anchors.centerIn: parent
+                        width: 44; height: 44; radius: 22
+                        color: Qt.rgba(0, 0, 0, 0.55)
+                        Text {
+                            anchors.centerIn: parent
+                            anchors.horizontalCenterOffset: 2
+                            text: "▶"
+                            color: "white"
+                            font.pixelSize: 18
+                        }
+                    }
                     Text {
                         visible: !attachment.modelData.thumb
                         anchors.centerIn: parent
-                        text: qsTr("Loading photo…")
+                        text: attachment.modelData.video ? qsTr("Loading video…") : qsTr("Loading photo…")
                         color: theme.muted
                         font.family: theme.font
                         font.pixelSize: 11
@@ -144,10 +157,8 @@ Item {
                 }
 
                 Text {
-                    text: attachment.modelData.available
-                          ? (attachment.modelData.image ? attachment.modelData.name + " · " + attachment.modelData.size
-                                                        : attachment.modelData.size)
-                          : qsTr("Not downloaded on the Mac yet")
+                    visible: !!attachment.modelData.caption
+                    text: attachment.modelData.caption
                     color: theme.muted
                     font.family: theme.font
                     font.pixelSize: 11

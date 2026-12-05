@@ -25,6 +25,7 @@
   "%1's screen is locked. Held here until it's unlocked.": "%1's screen is locked. Held here until it's unlocked.",
   "%1's screen is locked. Messages still arrive and plain messages still send.": "%1's screen is locked. Messages still arrive and plain messages still send.",
   "%1+ chats": "%1+ chats",
+  "%1, %2": "%1, %2",
   "%n chats": {
     "one": "%n chat",
     "other": "%n chats"
@@ -228,6 +229,7 @@
   "waiting": "waiting",
   "x cancel": "x cancel",
   "y copy": "y copy",
+  "yesterday %1": "yesterday %1",
   "you": "you",
   "yourself": "yourself",
   "↑ edit last": "↑ edit last",

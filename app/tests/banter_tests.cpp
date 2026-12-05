@@ -37,6 +37,12 @@ const QString Tahoe = "iMessage;+;tahoe";
 const QString Dad = "iMessage;-;dad";
 const QString Climb = "iMessage;+;climb";
 
+// Types text as key presses, one character at a time.
+void typeInto(QWindow *window, const char *text) {
+    for (const char *c = text; *c; ++c)
+        QTest::keyClick(window, *c);
+}
+
 bool write(const QString &path, const QByteArray &contents) {
     QFile file(path);
     return file.open(QIODevice::WriteOnly) && file.write(contents) == contents.size();
@@ -1113,6 +1119,250 @@ private slots:
         QVERIFY(backend.messageResults().first().toMap().value("html").toString().contains("<b>sauna</b>"));
         const QVariantMap hit = backend.messageResults().first().toMap();
         QVERIFY(backend.jumpTo(hit.value("chat").toString(), hit.value("guid").toString()) >= 0);
+    }
+
+    // New conversations -------------------------------------------------------------
+
+    void normalizesHandlesAsMessagesDoes() {
+        QCOMPARE(Backend::normalizeHandle("(415) 555-0144"), QString("+14155550144"));
+        QCOMPARE(Backend::normalizeHandle("1 415 555 0144"), QString("+14155550144"));
+        QCOMPARE(Backend::normalizeHandle("+44 20 7946 0958"), QString("+442079460958"));
+        QCOMPARE(Backend::normalizeHandle(" Noor.Haddad@Example.com "), QString("noor.haddad@example.com"));
+        QCOMPARE(Backend::normalizeHandle("tel:+14155550144"), QString("+14155550144"));
+        QCOMPARE(Backend::normalizeHandle("72166"), QString("72166"));
+        QCOMPARE(Backend::normalizeHandle("Sam"), QString());
+        QCOMPARE(Backend::normalizeHandle("12"), QString());
+        QCOMPARE(Backend::normalizeHandle("someone@nowhere"), QString());
+        QCOMPARE(Backend::handleKey("+14155550144"), Backend::handleKey("4155550144"));
+    }
+
+    void newMessageFindsTheChatTheyAlreadyHave() {
+        FakeMac mac;
+        Backend backend(mac.config());
+        backend.notifier()->setEnabled(false);
+        backend.start();
+        QVERIFY(waitLive(backend));
+        backend.openChat(Maya);
+        backend.startCompose();
+        QVERIFY(backend.composing());
+        QCOMPARE(backend.currentChat(), QString());
+        // Dad's number, typed as people type it.
+        QCOMPARE(backend.addRecipient("415 555 0133"), QString());
+        QCOMPARE(backend.currentChat(), Dad);
+        // Jonah, Priya and Lena are Tahoe crew, in any order.
+        backend.removeRecipient();
+        QCOMPARE(backend.addRecipient("+14155550122"), QString());
+        QCOMPARE(backend.currentChat(), Priya());
+        // Priya and Lena have no group of just the two of them.
+        QCOMPARE(backend.addRecipient("lena.fischer@example.com"), QString());
+        QVERIFY(backend.currentChat().startsWith("new:"));
+        QVERIFY(backend.currentChatInfo().value("isNew").toBool());
+        QCOMPARE(backend.addRecipient("4155550111"), QString());
+        QCOMPARE(backend.currentChat(), Tahoe);
+        QCOMPARE(backend.recipients().size(), 3);
+        QCOMPARE(backend.recipients().at(1).toMap().value("name").toString(), QString("Lena Fischer"));
+        // Twice is once; a name alone isn't a handle.
+        QCOMPARE(backend.addRecipient("+1 (415) 555-0111"), QString());
+        QCOMPARE(backend.recipients().size(), 3);
+        QVERIFY(!backend.addRecipient("Lena").isEmpty());
+        // Sending to a chat that exists is a plain send in it.
+        QCOMPARE(backend.sendCompose("save me a seat"), QString());
+        QVERIFY(!backend.composing());
+        QTRY_COMPARE_WITH_TIMEOUT(backend.store()->outbox().size(), 0, 10000);
+        QCOMPARE(mac.requests("chat.create").size(), 0);
+        QCOMPARE(mac.requests("send.text").size(), 1);
+        QCOMPARE(localMessagesWithText(backend.store(), Tahoe, "save me a seat"), 1);
+        // esc goes back where it was.
+        backend.startCompose();
+        backend.cancelCompose();
+        QCOMPARE(backend.currentChat(), Tahoe);
+        QVERIFY(!backend.composing());
+    }
+
+    void newMessageSuggestsPeopleFromChatsAndContacts() {
+        FakeMac mac;
+        Backend backend(mac.config());
+        backend.notifier()->setEnabled(false);
+        backend.start();
+        QVERIFY(waitLive(backend));
+        backend.startCompose();
+        auto names = [&] {
+            QStringList list;
+            for (const QVariant &s : backend.suggestions())
+                list << s.toMap().value("name").toString();
+            return list;
+        };
+        QVERIFY(!backend.suggestions().isEmpty());
+        backend.searchRecipients("sa");
+        QVERIFY(names().contains("Sam Ortiz"));
+        QVERIFY(names().contains("Saul Navarro"));
+        // Noor has no chat yet: only Contacts on the Mac knows them.
+        backend.searchRecipients("noor");
+        QTRY_VERIFY_WITH_TIMEOUT(names().contains("Noor Haddad"), 10000);
+        // A number typed out comes first, as it is.
+        backend.searchRecipients("+1 628 555 0100");
+        QCOMPARE(backend.suggestions().first().toMap().value("handle").toString(), QString("+16285550100"));
+        QVERIFY(backend.suggestions().first().toMap().value("raw").toBool());
+        // Someone picked isn't offered again.
+        QCOMPARE(backend.addRecipient("+14155550144", "Sam Ortiz"), QString());
+        backend.searchRecipients("sa");
+        QVERIFY(!names().contains("Sam Ortiz"));
+    }
+
+    void newMessageStartsAGroup() {
+        FakeMac mac;
+        Backend backend(mac.config());
+        backend.notifier()->setEnabled(false);
+        backend.start();
+        QVERIFY(waitLive(backend));
+        QTRY_VERIFY_WITH_TIMEOUT(backend.chatModel()->count() >= 10, 10000);
+        const int chats = backend.chatModel()->count();
+        backend.startCompose();
+        QCOMPARE(backend.addRecipient("+14155550144", "Sam Ortiz"), QString());
+        QCOMPARE(backend.addRecipient("noor.haddad@example.com", "Noor Haddad"), QString());
+        const QString key = backend.currentChat();
+        QVERIFY(key.startsWith("new:"));
+        QCOMPARE(backend.currentChatInfo().value("isNew").toBool(), true);
+        // Nothing to send to until it exists.
+        QVERIFY(!backend.sendFile(QFINDTESTDATA("banter_tests.cpp")).isEmpty());
+
+        QCOMPARE(backend.sendCompose("first one here"), QString());
+        QVERIFY(!backend.composing());
+        // Shown at once, before the Mac confirms.
+        QTRY_VERIFY(backend.threadModel()->count() >= 1);
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.currentChat().startsWith("new:"), 10000);
+        const QString chat = backend.currentChat();
+        QVERIFY(chat.startsWith("iMessage;+;"));
+        QTRY_COMPARE(backend.chatModel()->count(), chats + 1);
+        QCOMPARE(backend.store()->outbox().size(), 0);
+        QCOMPARE(localMessagesWithText(backend.store(), chat, "first one here"), 1);
+        QCOMPARE(mac.serverMessagesWithText("first one here"), 1);
+        const auto creates = mac.requests("chat.create");
+        QCOMPARE(creates.size(), 1);
+        const QJsonArray to = creates.first().value("params").toObject().value("to").toArray();
+        QCOMPARE(to.size(), 2);
+        QCOMPARE(to.at(0).toString(), QString("+14155550144"));
+        QCOMPARE(to.at(1).toString(), QString("noor.haddad@example.com"));
+        QVERIFY(backend.recipients().isEmpty());
+        // Then it's a chat like any other.
+        QCOMPARE(backend.sendText("and another"), QString());
+        QTRY_COMPARE_WITH_TIMEOUT(mac.serverMessagesWithText("and another"), 1, 10000);
+        QCOMPARE(mac.requests("chat.create").size(), 1);
+    }
+
+    void newMessageWaitsOfflineForTheMac() {
+        FakeMac mac;
+        Backend backend(mac.config({"--fail", "ssh: connect to host workstation port 22: Network is unreachable"}));
+        backend.notifier()->setEnabled(false);
+        backend.start();
+        QTRY_COMPARE_WITH_TIMEOUT(backend.connectionState(), QString("offline"), 10000);
+        backend.startCompose();
+        QCOMPARE(backend.addRecipient("+14155550144", "Sam Ortiz"), QString());
+        QCOMPARE(backend.addRecipient("noor.haddad@example.com"), QString());
+        QCOMPARE(backend.sendCompose("see you both there"), QString());
+        QCOMPARE(backend.store()->outbox().size(), 1);
+        QCOMPARE(backend.store()->outbox().first().method, QString("chat.create"));
+        QTRY_VERIFY(backend.threadModel()->count() >= 1);
+        // One chat is started once: what follows waits for it.
+        QCOMPARE(backend.sendText("bringing snacks"), QString("Wait for the first message to start this chat."));
+        QCOMPARE(backend.store()->outbox().size(), 1);
+    }
+
+    void newMessageOffersATextMessageWithoutIMessage() {
+        FakeMac mac;
+        Backend backend(mac.config());
+        backend.notifier()->setEnabled(false);
+        backend.start();
+        QVERIFY(waitLive(backend));
+        backend.startCompose();
+        // In the fake, +1 555 numbers take only text messages.
+        QCOMPARE(backend.addRecipient("+1 555 010 0200"), QString());
+        QCOMPARE(backend.sendCompose("is this the right number?"), QString());
+        QTRY_COMPARE_WITH_TIMEOUT(backend.store()->outbox().value(0).state, QString("failed"), 10000);
+        const OutboxItem failed = backend.store()->outbox().first();
+        QVERIFY(failed.error.contains("text message"));
+        QCOMPARE(failed.params.value("allow_sms").toBool(), true);
+        QCOMPARE(mac.serverMessagesWithText("is this the right number?"), 0);
+        // ↵ on it sends it as a text message, under the same client_id.
+        backend.retryOutbox(failed.clientId);
+        QTRY_COMPARE_WITH_TIMEOUT(backend.store()->outbox().size(), 0, 10000);
+        QVERIFY(backend.currentChat().startsWith("SMS;-;"));
+        QCOMPARE(mac.serverMessagesWithText("is this the right number?"), 1);
+        const auto creates = mac.requests("chat.create");
+        QCOMPARE(creates.size(), 2);
+        QCOMPARE(creates.at(0).value("params").toObject().value("client_id"),
+                 creates.at(1).value("params").toObject().value("client_id"));
+    }
+
+    void ctrlNStartsANewMessageFromTheKeyboard() {
+        QTemporaryDir dir;
+        Translator translator(dir.path() + "/language");
+        QCoreApplication::installTranslator(&translator);
+        Theme theme(dir.path());
+        FakeMac mac;
+        Backend backend(mac.config());
+        backend.notifier()->setEnabled(false);
+        backend.store()->setMeta("setup_done", "1");
+        AppController controller(false);
+        backend.start();
+        QVERIFY(waitLive(backend));
+
+        QQmlApplicationEngine engine;
+        QStringList warnings;
+        connect(&engine, &QQmlEngine::warnings, this, [&](const QList<QQmlError> &errors) {
+            for (const auto &error : errors)
+                warnings << error.toString();
+        });
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.rootContext()->setContextProperty("app", &controller);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window);
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        window->requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(window));
+        backend.openChat(Dad);
+
+        QTest::keyClick(window, Qt::Key_N, Qt::ControlModifier);
+        QTRY_VERIFY(backend.composing());
+        auto *to = window->findChild<QQuickItem *>("toField");
+        QVERIFY(to);
+        QTRY_VERIFY(to->hasActiveFocus());
+        typeInto(window, "sam");
+        QTest::keyClick(window, Qt::Key_Return);
+        QCOMPARE(backend.recipients().size(), 1);
+        QCOMPARE(backend.recipients().first().toMap().value("name").toString(), QString("Sam Ortiz"));
+        typeInto(window, "6285550188,");
+        QCOMPARE(backend.recipients().size(), 2);
+        QCOMPARE(to->property("text").toString(), QString());
+        // Backspace on an empty field takes the last person back.
+        QTest::keyClick(window, Qt::Key_Backspace);
+        QCOMPARE(backend.recipients().size(), 1);
+        typeInto(window, "noor.haddad@example.com");
+        QTest::keyClick(window, Qt::Key_Return);
+        QCOMPARE(backend.recipients().size(), 2);
+        QVERIFY(backend.currentChat().startsWith("new:"));
+        QVERIFY(window->title().contains("Sam"));
+
+        QTest::keyClick(window, Qt::Key_Tab);
+        typeInto(window, "dinner thursday?");
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_VERIFY_WITH_TIMEOUT(backend.currentChat().startsWith("iMessage;+;"), 10000);
+        QCOMPARE(mac.serverMessagesWithText("dinner thursday?"), 1);
+        QVERIFY(!backend.composing());
+
+        // esc from the To row goes back to the chat it started from.
+        backend.openChat(Dad);
+        QTest::keyClick(window, Qt::Key_N, Qt::ControlModifier);
+        QTRY_VERIFY(to->hasActiveFocus());
+        QTest::keyClick(window, Qt::Key_Escape);
+        QVERIFY(!backend.composing());
+        QCOMPARE(backend.currentChat(), Dad);
+        QCoreApplication::removeTranslator(&translator);
+        QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
     }
 
 private:

@@ -145,7 +145,8 @@ public final class AgentClient {
         let reply: JSON
         do { reply = try JSON.parse(line) } catch { throw BanterError("internal", "agent sent bad JSON: \(error)") }
         if let err = reply["error"] {
-            var e = BanterError(err["kind"]?.string ?? "internal", err["message"]?.string ?? "agent error", reason: err["reason"]?.string)
+            var e = BanterError(err["kind"]?.string ?? "internal", err["message"]?.string ?? "agent error", reason: err["reason"]?.string,
+                                extra: err["extra"]?.object ?? [])
             if e.kind == "unavailable", e.reason == nil { e.reason = "unknown" }
             throw e
         }
@@ -249,6 +250,12 @@ public final class AgentService {
             try require("typing.set")
             try rich.setTyping(try chat(), on: p["on"]?.bool ?? false)
             return ok()
+        case "chat.create":
+            try require("chat.create")
+            guard let handles = p["handles"]?.array?.compactMap({ $0.string }), !handles.isEmpty else { throw BanterError.bad("missing handles") }
+            let outcome = try rich.compose(to: handles, text: try str("text"), allowSMS: p["allow_sms"]?.bool ?? false,
+                                           dryRun: p["dry_run"]?.bool ?? false)
+            return ok(outcome.json.object ?? [])
         case "typing.status":
             guard capabilities()["typing.set"] == "ok", let s = rich.typingStatus() else {
                 return .object([("known", .bool(false))])
@@ -303,7 +310,8 @@ public final class AgentService {
                 do {
                     reply = .object([("result", try handle(op: op, params: req["params"] ?? .object([])))])
                 } catch let e as BanterError {
-                    reply = .object([("error", .object([("kind", .string(e.kind)), ("message", .string(e.message)), ("reason", .str(e.reason))]))])
+                    reply = .object([("error", .object([("kind", .string(e.kind)), ("message", .string(e.message)), ("reason", .str(e.reason)),
+                                                        ("extra", .object(e.extra))]))])
                 } catch {
                     reply = .object([("error", .object([("kind", .string("internal")), ("message", .string("\(error)"))]))])
                 }

@@ -56,6 +56,9 @@ final class FakeRich: RichActions {
     }
     func setTyping(_ chat: ChatTarget, on: Bool) throws { calls.append("typing \(on)") }
     func typingStatus() -> (chat: String?, active: Bool)? { nil }
+    func compose(to handles: [String], text: String, allowSMS: Bool, dryRun: Bool) throws -> ComposeOutcome {
+        throw BanterError("unavailable", "not here", reason: "not_built")
+    }
 }
 
 final class WriteTests: XCTestCase {

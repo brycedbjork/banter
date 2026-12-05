@@ -58,7 +58,7 @@ o.window({ class = "^banter$", title = "^banter · quick reply$" }, { float = tr
 | `ctrl u` | Next unread chat |
 | `/` | Search people and messages (`tab` narrows to this chat) |
 | `ctrl f` | Find in this chat |
-| `ctrl n` | Go to a chat |
+| `ctrl n` | New message: type names, numbers or emails in To (`↵` or `,` adds one, `⌫` takes the last back, `tab` moves on to the message). Several people start a group; people you already have a chat with go to it |
 | `ctrl p` | Pin chat (here, not on the Mac) |
 | `↵` / `⇧ ↵` | Send / new line |
 | `↑` | Edit your last message |
@@ -94,4 +94,4 @@ Made up by the fake banterd, in Ponzu Light and Dark: [all of them](docs/screens
 |---|---|
 | ![Picking a message](docs/screenshots/actions-ponzu-dark.png) | ![Workstation locked](docs/screenshots/locked-ponzu-light.png) |
 | ![Can't reach workstation](docs/screenshots/offline-ponzu-dark.png) | ![Search](docs/screenshots/search-ponzu-light.png) |
-| ![Waiting on Accessibility](docs/screenshots/grant-ponzu-dark.png) | |
+| ![Waiting on Accessibility](docs/screenshots/grant-ponzu-dark.png) | ![New message to a group](docs/screenshots/compose-ponzu-light.png) |

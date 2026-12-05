@@ -314,6 +314,15 @@ void Store::updateOutbox(const QString &clientId, const QString &state, const QS
     emit outboxChanged();
 }
 
+void Store::setOutboxParams(const QString &clientId, const QJsonObject &params) {
+    QSqlQuery query(QSqlDatabase::database(m_name));
+    query.prepare("UPDATE outbox SET params = ? WHERE client_id = ?");
+    query.addBindValue(compact(params));
+    query.addBindValue(clientId);
+    query.exec();
+    emit outboxChanged();
+}
+
 void Store::removeOutbox(const QString &clientId) {
     QSqlQuery query(QSqlDatabase::database(m_name));
     query.prepare("DELETE FROM outbox WHERE client_id = ?");

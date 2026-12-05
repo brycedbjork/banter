@@ -10,7 +10,8 @@ ApplicationWindow {
     minimumWidth: 380
     minimumHeight: 420
     visible: !app.background
-    title: backend.currentChatInfo.name ? "banter · " + backend.currentChatInfo.name : "banter"
+    title: backend.composing && !backend.currentChatInfo.name ? "banter · " + qsTr("New message")
+         : backend.currentChatInfo.name ? "banter · " + backend.currentChatInfo.name : "banter"
     color: theme.bg
     font.family: theme.font
 
@@ -21,8 +22,8 @@ ApplicationWindow {
 
     // Below about 760px the chat list hides and esc goes back to it.
     readonly property bool narrow: width < 760
-    readonly property bool listVisible: !narrow || backend.currentChat === ""
-    readonly property bool threadVisible: !narrow || backend.currentChat !== ""
+    readonly property bool listVisible: !narrow || (backend.currentChat === "" && !backend.composing)
+    readonly property bool threadVisible: !narrow || backend.currentChat !== "" || backend.composing
     readonly property bool overlayOpen: help.visible || search.visible || quitConfirm.visible || !backend.setupDone
     property bool quitting: false
 
@@ -107,7 +108,7 @@ ApplicationWindow {
     }
     Shortcut {
         sequence: "Ctrl+N"; enabled: !win.overlayOpen
-        onActivated: search.show(false)
+        onActivated: thread.newMessage()
     }
     Shortcut {
         sequence: "Ctrl+O"; enabled: !win.overlayOpen && backend.currentChat !== ""
@@ -154,7 +155,7 @@ ApplicationWindow {
         // Keys for the list when no chat is open (narrow, or nothing chosen).
         Item {
             id: listKeys
-            focus: backend.currentChat === "" && !win.overlayOpen
+            focus: backend.currentChat === "" && !backend.composing && !win.overlayOpen
             Keys.onPressed: (event) => {
                 if (event.text === "/") { search.show(false); event.accepted = true }
                 else if (event.text === "?") { help.visible = true; event.accepted = true }

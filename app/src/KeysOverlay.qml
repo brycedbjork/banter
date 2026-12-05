@@ -19,7 +19,10 @@ Rectangle {
     readonly property var groups: [
         { title: qsTr("CHATS"), keys: [[qsTr("Next / previous"), qsTr("ctrl j / k")], [qsTr("Next unread"), qsTr("ctrl u")],
                                        [qsTr("Search"), "/"], [qsTr("Find in this chat"), qsTr("ctrl f")],
-                                       [qsTr("Go to a chat"), qsTr("ctrl n")], [qsTr("Pin chat"), qsTr("ctrl p")]] },
+                                       [qsTr("Pin chat"), qsTr("ctrl p")]] },
+        { title: qsTr("NEW MESSAGE"), keys: [[qsTr("New message or group"), qsTr("ctrl n")], [qsTr("Pick a person"), "↑↓ ↵"],
+                                             [qsTr("Number or email as typed"), "↵ / ,"], [qsTr("Remove the last person"), "⌫"],
+                                             [qsTr("On to the message"), qsTr("tab")], [qsTr("Cancel"), qsTr("esc")]] },
         { title: qsTr("COMPOSE"), keys: [[qsTr("Send"), "↵"], [qsTr("New line"), "⇧ ↵"], [qsTr("Edit last"), "↑"],
                                          [qsTr("Attach file"), qsTr("ctrl o")], [qsTr("Paste image"), qsTr("ctrl v")]] },
         { title: qsTr("ON A MESSAGE"), keys: [[qsTr("Pick a message"), qsTr("alt ↑↓")], [qsTr("Tapback"), "1–6"],

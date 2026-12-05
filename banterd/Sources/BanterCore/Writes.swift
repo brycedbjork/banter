@@ -20,7 +20,7 @@ public final class Writes {
     }
 
     public static let deadlines: [String: TimeInterval] = [
-        "send.text": 15, "send.file": 60, "react": 10, "reply": 15, "edit": 10, "unsend": 10, "chat.markRead": 10,
+        "send.text": 15, "send.file": 60, "chat.create": 20, "react": 10, "reply": 15, "edit": 10, "unsend": 10, "chat.markRead": 10,
     ]
 
     // MARK: dedupe
@@ -100,19 +100,72 @@ public final class Writes {
 
     public func sendText(chat: String, text: String, clientID: String) throws -> JSON {
         guard !text.isEmpty else { throw BanterError.bad("text is empty") }
-        return try once(clientID, method: "send.text") {
+        return try once(clientID, method: "send.text") { try sendTextNow(chat: chat, text: text) }
+    }
+
+    func sendTextNow(chat: String, text: String, method: String = "send.text") throws -> JSON {
+        let store = try openStore()
+        let (t, chatRowID) = try target(store, chat: chat)
+        let since = try store.maxRowID()
+        _ = try agent.call("send.text", .object([("chat", t.json), ("text", .string(text))]))
+        let want = Self.normalize(text)
+        return try wait(method) { s in
+            for r in try s.db.query("""
+                SELECT m.ROWID AS rowid, m.guid, m.text, \(s.mcol("attributedBody")) AS attributedBody FROM message m
+                JOIN chat_message_join j ON j.message_id = m.ROWID
+                WHERE j.chat_id = ? AND m.ROWID > ? AND m.is_from_me = 1 ORDER BY m.ROWID
+                """, [.int(chatRowID), .int(since)]) where Self.normalize(bodyText(of: r)) == want {
+                if let g = r.string("guid"), let m = try s.message(guid: g) { return confirmed(m) }
+            }
+            return nil
+        }
+    }
+
+    // MARK: new conversations
+
+    /// Starts a conversation with these people, or continues the one they already have, as
+    /// Messages does: one handle goes to its 1:1 chat, several to the group with exactly them.
+    /// Only when there is none does agent open a New Message. Answers the chat with the message;
+    /// `created` says whether the chat is new. With dryRun nothing is sent: agent fills a New
+    /// Message up to Send and discards it.
+    public func createChat(to raw: [String], text: String, clientID: String, allowSMS: Bool = false, dryRun: Bool = false) throws -> JSON {
+        guard !text.isEmpty else { throw BanterError.bad("text is empty") }
+        let handles = try Handles.parse(raw)
+        return try once(clientID, method: "chat.create") {
             let store = try openStore()
-            let (t, chatRowID) = try target(store, chat: chat)
+            if let existing = try store.findChat(handles: handles) {
+                if dryRun {
+                    return .object([("state", .string("dry_run")), ("created", .bool(false)), ("chat", try store.chat(guid: existing) ?? .null)])
+                }
+                let r = try sendTextNow(chat: existing, text: text, method: "chat.create")
+                return .object([("state", .string("confirmed")), ("created", .bool(false)),
+                                ("chat", try openStore().chat(guid: existing) ?? .null), ("message", r["message"] ?? .null)])
+            }
+            try requireCapability("chat.create")
             let since = try store.maxRowID()
-            _ = try agent.call("send.text", .object([("chat", t.json), ("text", .string(text))]))
+            let outcome = try agent.call("chat.create", .object([
+                ("handles", .array(handles.map(JSON.string))), ("text", .string(text)),
+                ("allow_sms", .bool(allowSMS)), ("dry_run", .bool(dryRun)),
+            ]), timeout: 45)
+            if dryRun {
+                return .object([("state", .string("dry_run")), ("created", .bool(true)), ("chat", .null),
+                                ("service", outcome["service"] ?? .null), ("recipients", outcome["recipients"] ?? .null)])
+            }
             let want = Self.normalize(text)
-            return try wait("send.text") { s in
+            let keys = Set(handles.map(Handles.key))
+            return try wait("chat.create") { s in
                 for r in try s.db.query("""
-                    SELECT m.ROWID AS rowid, m.guid, m.text, \(s.mcol("attributedBody")) AS attributedBody FROM message m
+                    SELECT m.ROWID AS rowid, m.guid, m.text, \(s.mcol("attributedBody")) AS attributedBody, j.chat_id FROM message m
                     JOIN chat_message_join j ON j.message_id = m.ROWID
-                    WHERE j.chat_id = ? AND m.ROWID > ? AND m.is_from_me = 1 ORDER BY m.ROWID
-                    """, [.int(chatRowID), .int(since)]) where Self.normalize(bodyText(of: r)) == want {
-                    if let g = r.string("guid"), let m = try s.message(guid: g) { return confirmed(m) }
+                    WHERE m.ROWID > ? AND m.is_from_me = 1 ORDER BY m.ROWID
+                    """, [.int(since)]) where Self.normalize(bodyText(of: r)) == want {
+                    guard let chatID = r.int("chat_id"), let g = r.string("guid") else { continue }
+                    let members = Set(try s.participants(chatRowID: chatID).map(Handles.key))
+                    guard members == keys,
+                          let chatGUID = try s.db.query("SELECT guid FROM chat WHERE ROWID = ?", [.int(chatID)]).first?.string("guid"),
+                          let m = try s.message(guid: g) else { continue }
+                    return .object([("state", .string("confirmed")), ("created", .bool(true)),
+                                    ("chat", try s.chat(guid: chatGUID) ?? .null), ("message", m)])
                 }
                 return nil
             }

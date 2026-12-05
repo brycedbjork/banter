@@ -21,6 +21,13 @@ final class FakeUI: MessagesUI {
     var tapbacks: [String: El] = [:]
     var typing = false
     var convActions = ["Name:Mark as Read\nTarget:0x0"]
+    // The New Message: its To field and composer, whose placeholder names the service.
+    var composeOpen = false
+    var composeTo: [String] = []
+    var composeField = El("compose")
+    var composePlaceholder = "iMessage"
+    var unreachable: Set<String> = []
+    var composeTakesRecipients = true
 
     func bubble(_ guid: String, part: Int = 0, actions: [String]) -> El {
         let e = El("bubble \(guid)")
@@ -34,6 +41,10 @@ final class FakeUI: MessagesUI {
         switch link {
         case .message(let guid, let part): current = cells["p:\(part)/\(guid)"]
         case .chat(let t): openChat = t.guid; if drafts[t.guid] == nil { drafts[t.guid] = El("composer") }
+        case .compose(let handles):
+            composeOpen = true
+            composeTo = composeTakesRecipients ? handles.map { unreachable.contains($0) ? "\($0), Not registered" : "Someone, \($0)" } : []
+            composeField.value = ""
         }
     }
     func selectedMessageCell(timeout: TimeInterval) throws -> El {
@@ -75,6 +86,7 @@ final class FakeUI: MessagesUI {
         if el.name == "menu Reply…" { replyOpen = true; replyField.value = ""; focused = replyField }
     }
     func bodyField(timeout: TimeInterval) throws -> El {
+        if composeOpen { return composeField }
         guard let c = openChat, let d = drafts[c] else { throw BanterError("internal", "no composer") }
         return d
     }
@@ -83,14 +95,18 @@ final class FakeUI: MessagesUI {
         return f
     }
     func value(_ el: El) -> String { el.value }
+    func placeholder(_ el: El) -> String { el === composeField ? composePlaceholder : "" }
     func setValue(_ el: El, _ s: String) throws { log.append("set \(el.name)=\(s)"); el.value = s }
-    func pressReturn(in el: El) throws { log.append("return \(el.name)"); if el === replyField { el.value = "" } }
+    func pressReturn(in el: El) throws { log.append("return \(el.name)"); if el === replyField || el === composeField { el.value = "" } }
     func selectedConversationActions() throws -> [String] { convActions }
     func performOnSelectedConversation(action: String) throws { log.append("conv \(action.split(separator: "\n").first ?? "")") }
     func cancelOverlays() { if replyOpen { log.append("cancel reply view") }; replyOpen = false }
     func transcriptShowsTyping() -> Bool? { typing }
     func selectedChatTitle() -> String? { openChat }
     func sleep(_ seconds: TimeInterval) {}
+    func newMessageIsOpen() -> Bool { composeOpen }
+    func composeRecipients() -> [String] { composeOpen ? composeTo : [] }
+    func discardNewMessage() throws { log.append("discard"); composeOpen = false }
 }
 
 final class ActionTests: XCTestCase {

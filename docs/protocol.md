@@ -105,9 +105,11 @@ Tapbacks that reached the Mac as plain text are folded the same way. When someon
 A server whose protocol differs answers `bad_request` with `data.supported: [1]`.
 
 `Capabilities` maps each write method to `ok`, `locked`, `no_grant`, `messages_down`, `agent_down`, `unknown` or `not_built`:
-`{ "send.text": "ok", "send.file": "ok", "react": "ok", "reply": "ok", "edit": "ok", "unsend": "ok", "chat.markRead": "ok", "typing.set": "ok" }`
+`{ "send.text": "ok", "send.file": "ok", "chat.create": "ok", "react": "ok", "reply": "ok", "edit": "ok", "unsend": "ok", "chat.markRead": "ok", "typing.set": "ok" }`
 
-Sends go through Messages' AppleScript; the other methods drive Messages' window through Accessibility. So the rich methods are `no_grant` without the Accessibility grant (even while the screen is locked, since unlocking alone wouldn't help), `locked` while the screen is locked or another user has the console, and `messages_down` while Messages isn't running. Sends need the Automation grant (`no_grant` without it) and report `unknown` while the screen is locked: banterd tries them, and confirms against chat.db as usual.
+A server that predates a method leaves it out; the app treats a missing method as `not_built`.
+
+Sends go through Messages' AppleScript; the other methods drive Messages' window through Accessibility. `chat.create`'s capability is for starting a chat Messages doesn't have yet (a New Message window), so it follows the rich methods; a `chat.create` that lands in an existing chat is a plain send and needs only what `send.text` needs. So the rich methods are `no_grant` without the Accessibility grant (even while the screen is locked, since unlocking alone wouldn't help), `locked` while the screen is locked or another user has the console, and `messages_down` while Messages isn't running. Sends need the Automation grant (`no_grant` without it) and report `unknown` while the screen is locked: banterd tries them, and confirms against chat.db as usual.
 
 ### `subscribe`
 `{ "cursor": "…" | null }` → `{ "cursor": "…", "replayed": 37 }`
@@ -118,6 +120,16 @@ Replays every change after `cursor` as ordinary events, then streams live ones. 
 
 ### `chats.list`
 `{ "limit": 50, "before": "<ISO time>" | null }` → `{ "chats": [Chat], "more": true }`, newest activity first.
+
+### `chats.find`
+`{ "to": ["+14155550142", "maya.okafor@icloud.com"] }` → `{ "chat": Chat | null }`
+
+The chat Messages would use for these people: for one handle its 1:1 chat, for several the group with exactly them (any order), the one with the newest message if there are several. `null` when there is none. Handles are phone numbers or emails in any common spelling (`(415) 555-0142`, `+1 415 555 0142`, `tel:+14155550142`); anything else answers `bad_request` with `data.index`, the position of the first one that isn't.
+
+### `contacts.search`
+`{ "query": "maya", "limit": 10 }` → `{ "contacts": [{ "contact_id": "…", "name": "Maya Okafor", "handles": ["+14155550142", "maya.okafor@icloud.com"], "photo_hash": "…" | null }] }`
+
+People in Contacts whose name, number or email matches, case- and accent-insensitive; handles normalized as chat.db stores them.
 
 ### `messages.page`
 `{ "chat": "…", "before_rowid": 812345 | null, "limit": 50 }` → `{ "messages": [Message], "more": true }`, oldest first within the page.
@@ -144,6 +156,7 @@ Every write carries a `client_id` (a UUID the app makes) so a retry after a drop
 | method | params | waits for | deadline |
 |---|---|---|---|
 | `send.text` | `{ chat, text, client_id }` | a from-me row in that chat with that text | 15 s |
+| `chat.create` | `{ to: [handle], text, client_id, allow_sms?, dry_run? }` | a from-me row with that text in a chat whose participants are exactly `to` | 20 s |
 | `send.file` | `{ chat, name, size, sha256, client_id }`, then `send.file.chunk { client_id, offset, data }` until done (below) | a from-me row with an attachment of that name and size, transfer finished | 60 s |
 | `react` | `{ chat, guid, part, kind, emoji?, remove?, client_id }` | a from-me row with `associated_message_guid` `p:<part>/<guid>` | 10 s |
 | `reply` | `{ chat, guid, part, text, client_id }` | a from-me row with `thread_originator_guid` = guid | 15 s |
@@ -151,6 +164,14 @@ Every write carries a `client_id` (a UUID the app makes) so a retry after a drop
 | `unsend` | `{ guid, part, client_id }` | the part listed as retracted in `message_summary_info` | 10 s |
 | `chat.markRead` | `{ chat, client_id }` | the chat's incoming rows read | 10 s |
 | `typing.set` | `{ chat, on }` | nothing; answers `best_effort` | — |
+
+**Starting a conversation.** `chat.create` sends `text` to one person or several and answers `{ "state": "confirmed", "created": true | false, "chat": Chat, "message": Message }`. It goes where Messages would put it: when `chats.find` has a chat for `to`, it is a plain send there (`created: false`). Otherwise banterd agent opens a New Message in Messages' window (an `imessage://open?addresses=…` link, in the background), checks that the To field took every recipient, reads the service from the composer, types the text and presses Return; serve answers once the row appears, with the new chat (`created: true`). Anything short of a send discards the draft, so nothing is left in Messages. It answers `refused` with `data.reason`:
+
+- `not_imessage`: not everyone has iMessage and Messages would send it as a text message; `data.sms_available` is true and `data.service` says `SMS` or `RCS`. Send again with `allow_sms: true` to go ahead.
+- `not_registered`: Messages can't reach some recipients by iMessage or text message (an email that isn't on iMessage); `data.unreachable` lists their positions in `to`.
+- `draft_open`: Messages on the Mac already has a New Message someone is writing; banterd won't touch it.
+
+`dry_run: true` does everything up to Return, then discards the draft and answers `{ "state": "dry_run", "created": true, "chat": null, "service": "iMessage", "recipients": 2 }` (or, for an existing chat, `created: false` and the chat). Nothing is sent. Like every write, `refused` isn't remembered, so the same `client_id` may try again.
 
 `chat.markRead` answers `{ "state": "confirmed", "chat": Chat }`, and `typing.set` answers `{ "state": "best_effort" }`. Rich actions never touch a draft already in the Mac's compose field: if Messages' composer for that chat holds text, `typing.set` does nothing and the others leave the draft as they found it.
 
@@ -171,4 +192,4 @@ Outgoing files are staged in `~/Pictures/.banterd-outbox` (Messages is sandboxed
 
 ## MCP
 
-`banterd mcp` speaks MCP over stdio on the same core, for agents through Executor. Its tools are read-mostly: `list_chats`, `read_chat`, `search_messages`, `get_attachment`, `find_contact`, `check_access`, and `send_message` (text, and files by path on the Mac). Executor gates `send_message` behind approval. It never exposes rich actions until those are built and tested for the app.
+`banterd mcp` speaks MCP over stdio on the same core, for agents through Executor. Its tools are read-mostly: `list_chats`, `read_chat`, `search_messages`, `get_attachment`, `find_contact`, `check_access`, and `send_message` (text, and files by path on the Mac). `send_message`'s `to` is a chat id, or one or more people (phone numbers, emails or contact names, separated by commas): people who already have a conversation get it, and otherwise it starts one with `chat.create`, a group for several. `allow_sms` lets it start one as a text message. Executor gates `send_message` behind approval. It never exposes rich actions until those are built and tested for the app.

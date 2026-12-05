@@ -40,8 +40,9 @@ public struct ChatTarget: Equatable {
 
 /// The write methods and their capability states (docs/protocol.md, `hello`).
 public enum Capability {
-    public static let writeMethods = ["send.text", "send.file", "react", "reply", "edit", "unsend", "chat.markRead", "typing.set"]
-    public static let richMethods = ["react", "reply", "edit", "unsend", "chat.markRead", "typing.set"]
+    public static let writeMethods = ["send.text", "send.file", "chat.create", "react", "reply", "edit", "unsend", "chat.markRead", "typing.set"]
+    /// chat.create drives Messages' New Message window, so it needs what the rich actions need.
+    public static let richMethods = ["chat.create", "react", "reply", "edit", "unsend", "chat.markRead", "typing.set"]
     public static let states: Set<String> = ["ok", "locked", "no_grant", "messages_down", "agent_down", "unknown", "not_built"]
 
     public static func all(_ state: String) -> [String: String] {
@@ -132,6 +133,20 @@ public protocol RichActions: AnyObject {
     func setTyping(_ chat: ChatTarget, on: Bool) throws
     /// Whether the chat open in Messages shows the other side typing; nil if unknown.
     func typingStatus() -> (chat: String?, active: Bool)?
+    /// Starts a conversation Messages doesn't have yet: a New Message to these handles with this
+    /// text. With dryRun it stops just before Send and discards the draft.
+    func compose(to handles: [String], text: String, allowSMS: Bool, dryRun: Bool) throws -> ComposeOutcome
+}
+
+/// What the New Message showed: the service Messages would send on, and how many recipients the
+/// To field took.
+public struct ComposeOutcome: Equatable {
+    public var service: String
+    public var recipients: Int
+    public var sent: Bool
+    public var json: JSON {
+        .object([("service", .string(service)), ("recipients", .int(Int64(recipients))), ("sent", .bool(sent))])
+    }
 }
 
 public final class NotBuiltRichActions: RichActions {
@@ -145,6 +160,7 @@ public final class NotBuiltRichActions: RichActions {
     public func markRead(_ chat: ChatTarget) throws { throw no() }
     public func setTyping(_ chat: ChatTarget, on: Bool) throws { throw no() }
     public func typingStatus() -> (chat: String?, active: Bool)? { nil }
+    public func compose(to handles: [String], text: String, allowSMS: Bool, dryRun: Bool) throws -> ComposeOutcome { throw no() }
 }
 
 // MARK: - The Accessibility route, against an abstract Messages UI
@@ -153,8 +169,18 @@ public final class NotBuiltRichActions: RichActions {
 public enum MessagesLink: Equatable {
     case message(guid: String, part: Int)
     case chat(ChatTarget)
+    /// A New Message with these recipients in its To field. Messages opens the existing
+    /// conversation instead when the addresses already have one.
+    case compose([String])
 
     public var url: String {
+        if case .compose(let handles) = self {
+            // Percent-encoded by hand: a literal + would come through as a space.
+            var allowed = CharacterSet.alphanumerics
+            allowed.insert(charactersIn: "@._-")
+            let list = handles.map { $0.addingPercentEncoding(withAllowedCharacters: allowed) ?? "" }.joined(separator: ",")
+            return "imessage://open?addresses=" + list
+        }
         var c = URLComponents()
         c.scheme = "imessage"
         c.path = "open"
@@ -167,6 +193,8 @@ public enum MessagesLink: Equatable {
             } else {
                 c.queryItems = [URLQueryItem(name: "address", value: t.handles.first ?? t.identifier)]
             }
+        case .compose:
+            break
         }
         return c.url?.absoluteString ?? "imessage://open"
     }
@@ -195,6 +223,8 @@ public protocol MessagesUI: AnyObject {
     func bodyField(timeout: TimeInterval) throws -> Element
     func focusedTextField(timeout: TimeInterval) throws -> Element
     func value(_ el: Element) -> String
+    /// A text field's placeholder (what it shows while empty).
+    func placeholder(_ el: Element) -> String
     func setValue(_ el: Element, _ s: String) throws
     func pressReturn(in el: Element) throws
     func selectedConversationActions() throws -> [String]
@@ -203,6 +233,13 @@ public protocol MessagesUI: AnyObject {
     func transcriptShowsTyping() -> Bool?
     func selectedChatTitle() -> String?
     func sleep(_ seconds: TimeInterval)
+    /// Whether the conversation list has a New Message (a compose that isn't a chat yet).
+    func newMessageIsOpen() -> Bool
+    /// The To field's recipients, as Messages describes each: "Maya Okafor, maya@example.com",
+    /// "+1 (415) 555-0142, +14155550142", or "nobody@example.com, Not registered".
+    func composeRecipients() -> [String]
+    /// Deletes the New Message, draft and all, with its row's own trash action.
+    func discardNewMessage() throws
 }
 
 /// Localized action titles, read from ChatKit on the Mac; English defaults elsewhere.
@@ -214,6 +251,12 @@ public struct MessagesStrings {
     public var markAsRead = "Mark as Read"
     public var markAsUnread = "Mark as Unread"
     public var addEmojiTapback = "Add Emoji as Tapback"
+    public var newMessage = "New Message"
+    public var to = "To:"
+    /// The composer's placeholder names the service a New Message would go out on.
+    public var servicePlaceholders: [String: String] = [
+        "iMessage": "iMessage", "Text Message • SMS": "SMS", "Text Message": "SMS", "Text Message • RCS": "RCS",
+    ]
     public var directTapback: [String: String] = [
         "love": "Heart", "like": "Thumbs up", "dislike": "Thumbs down",
         "laugh": "Ha ha!", "emphasize": "Exclamation mark", "question": "Question mark",
@@ -475,11 +518,98 @@ extension UIRichActions {
         }
     }
 
+    /// A New Message, as Messages' own window starts one: the To field filled from an
+    /// imessage://open?addresses= link, each recipient checked, the service read from the
+    /// composer's placeholder, the text set, Return. Anything short of a send (a recipient Messages
+    /// can't reach, SMS when it wasn't allowed, a dry run, a failed step) discards the draft, so
+    /// nothing is left in Messages. A New Message someone was already writing on the Mac is never
+    /// touched: the action is refused instead.
+    public func compose(to handles: [String], text: String, allowSMS: Bool, dryRun: Bool) throws -> ComposeOutcome {
+        guard !handles.isEmpty else { throw BanterError.bad("no recipients") }
+        guard !text.isEmpty else { throw BanterError.bad("empty message") }
+        return try serialized {
+            if ui.newMessageIsOpen() {
+                throw BanterError("refused", "Messages on the Mac already has a New Message open; send or delete it there first", reason: "draft_open")
+            }
+            try step("open a new message") { try ui.open(.compose(handles)) }
+            var recipients: [String] = []
+            var waited: TimeInterval = 0
+            while true {
+                if ui.newMessageIsOpen() {
+                    recipients = ui.composeRecipients()
+                    if recipients.count >= handles.count { break }
+                }
+                if waited >= 4 { break }
+                ui.sleep(0.1)
+                waited += 0.1
+            }
+            guard ui.newMessageIsOpen() else {
+                // serve only asks when chat.db has no such chat, so Messages showing an existing
+                // conversation means the two disagree; never type into it.
+                throw fail(at: "open a new message", "Messages didn't open a New Message for these recipients")
+            }
+            do {
+                guard recipients.count == handles.count else {
+                    throw fail(at: "fill the To field", "it shows \(recipients.count) of \(handles.count) recipients")
+                }
+                let unreachable = handles.indices.filter { i in !recipients.contains { ComposeRecipient.matches($0, handles[i]) } }
+                if !unreachable.isEmpty {
+                    throw BanterError("refused", "Messages can't reach \(unreachable.count) of the recipients by iMessage or text message",
+                                      reason: "not_registered", extra: [("unreachable", .array(unreachable.map { .int(Int64($0)) }))])
+                }
+                let field = try step("find the message field") { try ui.bodyField(timeout: 1.5) }
+                let shown = ui.placeholder(field)
+                let placeholder = shown.isEmpty ? ui.value(field) : shown
+                guard let service = strings.servicePlaceholders[placeholder] else {
+                    throw fail(at: "read the service", "the message field shows neither iMessage nor Text Message")
+                }
+                if service != "iMessage" && !allowSMS {
+                    throw BanterError("refused", "not everyone here has iMessage; Messages would send this as a text message (\(service))",
+                                      reason: "not_imessage", extra: [("sms_available", .bool(true)), ("service", .string(service))])
+                }
+                try step("set the message text") { try ui.setValue(field, text) }
+                guard ui.value(field) == text else { throw fail(at: "set the message text", "the field didn't take the text") }
+                if dryRun {
+                    discardCompose()
+                    return ComposeOutcome(service: service, recipients: recipients.count, sent: false)
+                }
+                try step("press Return in the message field") { try ui.pressReturn(in: field) }
+                for _ in 0..<30 {
+                    let v = ui.value(field)
+                    if v.isEmpty || v != text { break }
+                    ui.sleep(0.1)
+                }
+                return ComposeOutcome(service: service, recipients: recipients.count, sent: true)
+            } catch {
+                discardCompose()
+                throw error
+            }
+        }
+    }
+
+    func discardCompose() {
+        if let f = try? ui.bodyField(timeout: 0.5) { try? ui.setValue(f, "") }
+        try? ui.discardNewMessage()
+        ui.sleep(0.2)
+    }
+
     public func typingStatus() -> (chat: String?, active: Bool)? {
         queue.sync { () -> (chat: String?, active: Bool)? in
             guard let opened = lastOpened, let t = ui.transcriptShowsTyping() else { return nil }
             guard ui.selectedChatTitle() == opened.title else { return (nil, false) }
             return (opened.guid, t)
         }
+    }
+}
+
+/// One To-field recipient as Messages describes it: "<shown name>, <handle>", or
+/// "<address>, Not registered" for one it can't reach.
+public enum ComposeRecipient {
+    public static func matches(_ description: String, _ handle: String) -> Bool {
+        let d = description.replacingOccurrences(of: "\u{200E}", with: "").replacingOccurrences(of: "\u{200F}", with: "")
+        guard let comma = d.range(of: ", ", options: .backwards) else { return Handles.key(d) == Handles.key(handle) }
+        let detail = String(d[comma.upperBound...]).trimmingCharacters(in: .whitespaces)
+        guard detail.contains("@") || Handles.digits(detail).count >= 3 else { return false }
+        return Handles.key(detail) == Handles.key(handle)
     }
 }

@@ -91,7 +91,7 @@ public final class Server {
         let queue: DispatchQueue
         switch method {
         case "hello", "subscribe": queue = feedQueue
-        case "chats.list", "messages.page", "messages.search", "attachment.get", "contact.photo": queue = readQueue
+        case "chats.list", "chats.find", "contacts.search", "messages.page", "messages.search", "attachment.get", "contact.photo": queue = readQueue
         default: queue = writeQueue
         }
         queue.async { [self] in
@@ -138,6 +138,13 @@ public final class Server {
 
     func clientID(_ p: JSON) throws -> String { try str(p, "client_id") }
 
+    func strings(_ p: JSON, _ k: String) throws -> [String] {
+        guard let a = p[k]?.array else { throw BanterError.bad("\(k) must be a list") }
+        let list = a.compactMap { $0.string }
+        guard list.count == a.count else { throw BanterError.bad("\(k) must be a list of strings") }
+        return list
+    }
+
     public func dispatch(_ method: String, _ p: JSON) throws -> JSON {
         switch method {
         case "hello": return try hello(p)
@@ -150,6 +157,17 @@ public final class Server {
             }
             let (chats, more) = try store().chats(limit: Int(p["limit"]?.int ?? 50), before: before)
             return .object([("chats", .array(chats)), ("more", .bool(more))])
+        case "chats.find":
+            let handles = try Handles.parse(try strings(p, "to"))
+            let s = try store()
+            return .object([("chat", try s.findChat(handles: handles).flatMap { try s.chat(guid: $0) } ?? .null)])
+        case "contacts.search":
+            let q = try str(p, "query")
+            let limit = Int(min(max(p["limit"]?.int ?? 10, 1), 50))
+            return .object([("contacts", .array(contacts.search(q, limit: limit).map { c in
+                .object([("contact_id", .string(c.id)), ("name", .string(c.name)),
+                         ("handles", .array(c.handles.map { .string(Handles.normalize($0) ?? $0) })), ("photo_hash", .str(c.photoHash))])
+            }))])
         case "messages.page":
             let (msgs, more) = try store().messagesPage(chat: try str(p, "chat"), beforeRowID: p["before_rowid"]?.int, limit: Int(p["limit"]?.int ?? 50))
             return .object([("messages", .array(msgs)), ("more", .bool(more))])
@@ -168,6 +186,9 @@ public final class Server {
         case "contact.photo": return try contactPhoto(p)
         case "send.text":
             return try writes.sendText(chat: try str(p, "chat"), text: try str(p, "text"), clientID: try clientID(p))
+        case "chat.create":
+            return try writes.createChat(to: try strings(p, "to"), text: try str(p, "text"), clientID: try clientID(p),
+                                         allowSMS: p["allow_sms"]?.bool ?? false, dryRun: p["dry_run"]?.bool ?? false)
         case "send.file":
             guard let size = p["size"]?.int else { throw BanterError.bad("missing size") }
             return try writes.beginFile(chat: try str(p, "chat"), name: try str(p, "name"), size: size, sha256: try str(p, "sha256"), clientID: try clientID(p))

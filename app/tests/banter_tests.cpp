@@ -1365,6 +1365,51 @@ private slots:
         QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
     }
 
+    void rightClickPicksAMessage() {
+        QTemporaryDir dir;
+        Translator translator(dir.path() + "/language");
+        QCoreApplication::installTranslator(&translator);
+        Theme theme(dir.path());
+        FakeMac mac;
+        Backend backend(mac.config());
+        backend.notifier()->setEnabled(false);
+        backend.store()->setMeta("setup_done", "1");
+        AppController controller(false);
+        backend.start();
+        QVERIFY(waitLive(backend));
+
+        QQmlApplicationEngine engine;
+        QStringList warnings;
+        connect(&engine, &QQmlEngine::warnings, this, [&](const QList<QQmlError> &errors) {
+            for (const auto &error : errors)
+                warnings << error.toString();
+        });
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.rootContext()->setContextProperty("app", &controller);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window);
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        backend.openChat(Dad);
+
+        auto *thread = item(window->contentItem(), "thread");
+        auto *list = item(window->contentItem(), "messages");
+        QVERIFY(thread && list);
+        QTRY_VERIFY(list->property("count").toInt() > 0);
+        const int last = list->property("count").toInt() - 1;
+        QQuickItem *row = nullptr;
+        QTRY_VERIFY(QMetaObject::invokeMethod(list, "itemAtIndex", Q_RETURN_ARG(QQuickItem *, row), Q_ARG(int, last)) && row);
+        QCOMPARE(thread->property("picked").toInt(), -1);
+        const QPoint centre = row->mapToScene(QPointF(row->width() / 2, row->height() / 2)).toPoint();
+        QTest::mouseClick(window, Qt::RightButton, {}, centre);
+        QTRY_COMPARE(thread->property("picked").toInt(), last);
+        QCoreApplication::removeTranslator(&translator);
+        QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
+    }
+
 private:
     static QString Priya() { return "iMessage;-;priya"; }
 };

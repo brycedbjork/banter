@@ -522,6 +522,7 @@ Rectangle {
             anchors.bottom: parent.bottom
             height: Math.min(parent.height, contentHeight + topMargin + bottomMargin)
             clip: true
+            objectName: "messages"
             model: backend.thread
             spacing: 6
             property bool stick: true
@@ -547,6 +548,11 @@ Rectangle {
                 TapHandler {
                     acceptedButtons: Qt.LeftButton
                     onDoubleTapped: if (parent.type === "message" || parent.type === "pending") pane.pick(parent.index)
+                }
+                // Right-click opens the same tapbacks and actions, as in Messages.
+                TapHandler {
+                    acceptedButtons: Qt.RightButton
+                    onTapped: if (parent.type === "message" || parent.type === "pending") pane.pick(parent.index)
                 }
             }
 

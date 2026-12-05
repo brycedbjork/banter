@@ -25,6 +25,16 @@ Rectangle {
     signal helpRequested()
     signal backRequested()
 
+    // A word beside a message for a moment ("Copied"), in its empty side.
+    property string flashGuid: ""
+    property string flashText: ""
+    function flash(guid, text) {
+        flashText = text
+        flashGuid = guid
+        flashTimer.restart()
+    }
+    Timer { id: flashTimer; interval: 1400; onTriggered: pane.flashGuid = "" }
+
     function focusComposer() {
         picked = -1
         if (backend.currentChat !== "" || composing)
@@ -160,6 +170,8 @@ Rectangle {
             else { error = backend.unsend(row.guid, a.part); if (!error) focusComposer() }
         } else if (action === "copy") {
             backend.copyText(a.text)
+            flash(row.guid, qsTr("Copied"))
+            focusComposer() // done with the message
         } else if (action === "open") {
             if (row.attachments.length) backend.openAttachment(row.attachments[0].guid)
         }
@@ -553,6 +565,7 @@ Rectangle {
 
             delegate: MessageRow {
                 picked: index === pane.picked
+                flash: pane.flashGuid !== "" && guid === pane.flashGuid ? pane.flashText : ""
                 actions: index === pane.picked ? pane.pickedActions : ({})
                 menuAbove: {
                     if (index !== pane.picked) return false

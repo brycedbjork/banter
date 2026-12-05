@@ -161,6 +161,20 @@ int main(int argc, char *argv[]) {
     } else if (scenario == "actions") {
         open(maya);
         pick("leaving at 6:30 tonight, I'll pick you up");
+    } else if (scenario == "copied") {
+        // c on a message: "Copied" beside it, and the pick let go.
+        open(maya);
+        pick("can we make it 7? I have a 5:30 call that always runs long");
+        QTest::qWait(1200);
+        QMetaObject::invokeMethod(thread, "doAction", Q_ARG(QVariant, "copy"), Q_ARG(QVariant, QVariant()));
+        // Grab while it shows: the common wait below would outlast it.
+        QTest::qWait(300);
+        QDir().mkpath(parser.value(outOption));
+        const QString shot = parser.value(outOption) + "/copied-" + parser.value(themeOption) + ".png";
+        if (!grab->grabWindow().save(shot))
+            return 1;
+        QTextStream(stdout) << shot << "\n";
+        return 0;
     } else if (scenario == "grant") {
         open(maya);
         pick("leaving at 6:30 tonight, I'll pick you up");

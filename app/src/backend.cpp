@@ -1482,12 +1482,8 @@ void Backend::openAttachment(const QString &guid) {
 }
 
 void Backend::copyText(const QString &text) {
+    // The thread shows "Copied" beside the message itself.
     QGuiApplication::clipboard()->setText(text);
-    setNotice(tr("Copied"));
-    QTimer::singleShot(1500, this, [this] {
-        if (m_notice == tr("Copied"))
-            setNotice({});
-    });
 }
 
 // New messages -----------------------------------------------------------------

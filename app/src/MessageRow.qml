@@ -28,6 +28,7 @@ Item {
     required property bool gapBefore
 
     property bool picked: false
+    property string flash: "" // a word beside the bubble for a moment, like "Copied"
     property bool menuAbove: false
     property var actions: ({})
     signal pickAction(string action, var argument)
@@ -400,6 +401,27 @@ Item {
             font.family: theme.font
             font.pixelSize: 11
         }
+    }
+
+    // "Copied" (or similar), muted, in the empty side next to the bubble; it fades.
+    Text {
+        id: flashText
+        readonly property Item anchorItem: bubbleSlot.visible ? bubbleSlot : content
+        readonly property point at: {
+            void (anchorItem.x + anchorItem.y + anchorItem.width + anchorItem.height + row.width + row.height)
+            return anchorItem.mapToItem(row, 0, 0)
+        }
+        text: row.flash || shown
+        property string shown: ""
+        onTextChanged: if (row.flash) shown = row.flash
+        x: row.fromMe ? at.x - implicitWidth - 10 : at.x + anchorItem.width + 10
+        y: at.y + Math.max(0, Math.min(anchorItem.height, 44) - implicitHeight) / 2
+        opacity: row.flash ? 1 : 0
+        visible: opacity > 0
+        Behavior on opacity { NumberAnimation { duration: row.flash ? 120 : 400 } }
+        color: theme.muted
+        font.family: theme.font
+        font.pixelSize: 11
     }
 
     // Pick mode: the tapback row above the bubble and the actions below.

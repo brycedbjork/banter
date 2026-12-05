@@ -14,6 +14,8 @@
 #include <QQuickItem>
 #include <QQuickStyle>
 #include <QQuickWindow>
+#include <QClipboard>
+#include <QGuiApplication>
 #include <QRegularExpression>
 #include <QProcess>
 #include <QSignalSpy>
@@ -1422,6 +1424,17 @@ private slots:
         QTRY_COMPARE(thread->property("picked").toInt(), last);
         QTest::keyClick(window, Qt::Key_Down);
         QTRY_COMPARE(thread->property("picked").toInt(), -1);
+
+        // c copies the picked message, says so beside it, and lets go of it.
+        QTest::keyClick(window, Qt::Key_Up);
+        QTRY_COMPARE(thread->property("picked").toInt(), last);
+        QTest::keyClick(window, Qt::Key_C);
+        QTRY_COMPARE(thread->property("picked").toInt(), -1);
+        QVERIFY(!QGuiApplication::clipboard()->text().isEmpty());
+        QCOMPARE(thread->property("flashText").toString(), QString("Copied"));
+        QVERIFY(!thread->property("flashGuid").toString().isEmpty());
+        QVERIFY(backend.notice().isEmpty());
+        QTRY_COMPARE(row->property("flash").toString(), QString("Copied"));
         QCoreApplication::removeTranslator(&translator);
         QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
     }

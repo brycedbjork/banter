@@ -619,7 +619,7 @@ Rectangle {
                 else if (event.text === "r" || event.key === Qt.Key_Return) { pane.doAction("reply") }
                 else if (event.text === "e") { pane.doAction("edit") }
                 else if (event.text === "u") { pane.doAction("unsend") }
-                else if (event.text === "y") { pane.doAction("copy") }
+                else if (event.text === "c" || event.text === "y") { pane.doAction("copy") }
                 else if (event.key === Qt.Key_Space) { pane.doAction("open") }
                 else if (event.text === "?") { pane.helpRequested() }
                 else if (event.text === "/") { pane.searchRequested(false) }
@@ -774,12 +774,9 @@ Rectangle {
                                     }
                                     event.accepted = true
                                 } else if (event.key === Qt.Key_Up && composer.length === 0 && !alt) {
-                                    const guid = backend.lastEditable()
-                                    if (guid) {
-                                        const index = backend.thread.indexOf("m:" + guid)
-                                        pane.pick(index)
-                                        pane.doAction("edit")
-                                    }
+                                    // ↑ from an empty box walks up the thread; the picked
+                                    // message takes 1–6, r, e, u, c. (Edit last is ↑ then e.)
+                                    pane.movePick(-1)
                                     event.accepted = true
                                 } else if (ctrl && event.key === Qt.Key_V && backend.clipboardHasImage()) {
                                     const error = backend.pasteImage()
@@ -821,9 +818,9 @@ Rectangle {
                     model: pane.picked >= 0
                         ? (backend.thread.get(pane.picked).type === "pending"
                            ? [qsTr("↑↓ move"), qsTr("x cancel"), qsTr("↵ retry"), qsTr("esc back to typing")]
-                           : [qsTr("1–6 tapback"), qsTr("r reply"), qsTr("e edit"), qsTr("u unsend"), qsTr("y copy"), qsTr("esc back to typing")])
+                           : [qsTr("↑↓ move"), qsTr("1–6 tapback"), qsTr("r reply"), qsTr("c copy"), qsTr("e edit"), qsTr("u unsend"), qsTr("esc back to typing")])
                         : pane.composing ? [qsTr("↵ send"), qsTr("⇧↵ new line"), qsTr("esc back to To")]
-                        : [qsTr("↑ edit last"), qsTr("alt ↑↓ pick a message"), qsTr("⇧↵ new line"), qsTr("ctrl o attach"), qsTr("ctrl v paste image")]
+                        : [qsTr("↑ pick a message"), qsTr("⇧↵ new line"), qsTr("ctrl o attach"), qsTr("ctrl v paste image")]
                     delegate: Text {
                         required property string modelData
                         text: modelData

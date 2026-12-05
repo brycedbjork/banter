@@ -61,11 +61,10 @@ o.window({ class = "^banter$", title = "^banter · quick reply$" }, { float = tr
 | `ctrl n` | New message: type names, numbers or emails in To (`↵` or `,` adds one, `⌫` takes the last back, `tab` moves on to the message). Several people start a group; people you already have a chat with go to it |
 | `ctrl p` | Pin chat (here, not on the Mac) |
 | `↵` / `⇧ ↵` | Send / new line |
-| `↑` | Edit your last message |
 | `ctrl o` / `ctrl v` | Attach a file / paste an image |
-| `alt ↑↓` | Pick a message |
+| `↑` / `↓` | Pick a message: `↑` from an empty message box (or `alt ↑` anytime), right-click works too; `↓` past the last one goes back to typing |
 | `1`–`6` | Tapback on the picked message |
-| `r` `e` `u` `y` | Reply, edit, unsend, copy the picked message |
+| `r` `c` `e` `u` | Reply, copy, edit, unsend the picked message (`↑` then `e` edits your last one) |
 | `space` | Open the picked message's attachment |
 | `x` | Cancel a send that hasn't gone |
 | `esc` | Back to typing; in a narrow window, back to the list |

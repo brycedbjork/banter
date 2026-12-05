@@ -1365,7 +1365,7 @@ private slots:
         QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
     }
 
-    void rightClickPicksAMessage() {
+    void rightClickAndArrowsPickMessages() {
         QTemporaryDir dir;
         Translator translator(dir.path() + "/language");
         QCoreApplication::installTranslator(&translator);
@@ -1393,7 +1393,7 @@ private slots:
         auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
         QVERIFY(window);
         QVERIFY(QTest::qWaitForWindowExposed(window));
-        backend.openChat(Dad);
+        backend.openChat("iMessage;+;tahoe");
 
         auto *thread = item(window->contentItem(), "thread");
         auto *list = item(window->contentItem(), "messages");
@@ -1406,6 +1406,22 @@ private slots:
         const QPoint centre = row->mapToScene(QPointF(row->width() / 2, row->height() / 2)).toPoint();
         QTest::mouseClick(window, Qt::RightButton, {}, centre);
         QTRY_COMPARE(thread->property("picked").toInt(), last);
+
+        // From the keyboard: esc back to typing, ↑ from the empty box picks the
+        // newest message, ↑ again the one before, ↓ twice back to typing.
+        window->requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(window));
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_COMPARE(thread->property("picked").toInt(), -1);
+        QTest::keyClick(window, Qt::Key_Up);
+        QTRY_COMPARE(thread->property("picked").toInt(), last);
+        QTest::keyClick(window, Qt::Key_Up);
+        QTRY_VERIFY(thread->property("picked").toInt() < last);
+        QVERIFY(thread->property("picked").toInt() >= 0);
+        QTest::keyClick(window, Qt::Key_Down);
+        QTRY_COMPARE(thread->property("picked").toInt(), last);
+        QTest::keyClick(window, Qt::Key_Down);
+        QTRY_COMPARE(thread->property("picked").toInt(), -1);
         QCoreApplication::removeTranslator(&translator);
         QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
     }

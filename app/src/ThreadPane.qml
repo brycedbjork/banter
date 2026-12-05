@@ -97,6 +97,21 @@ Rectangle {
         }
     }
 
+    // The hint row for a picked message: only what can be done to it, with the
+    // reason when something can't (the strip beside the bubble leaves those out).
+    function pickHints(a) {
+        // Keys first; a held or not-yet-granted tapback or reply says why. An
+        // edit or unsend window that has passed just drops out.
+        const hints = [qsTr("↑↓ move")]
+        hints.push(a.reactAvailable === true ? qsTr("1–6 tapback") : (a.reactNote || ""))
+        if (a.replyAvailable === true) hints.push(qsTr("r reply"))
+        if (a.text) hints.push(qsTr("c copy"))
+        if (a.showEdit === true && a.canEdit === true) hints.push(qsTr("e edit"))
+        if (a.showUnsend === true && a.canUnsend === true) hints.push(qsTr("u unsend"))
+        if (a.receipt) hints.push(a.receipt)
+        return hints.filter(h => !!h)
+    }
+
     function movePick(step) {
         let index = picked < 0 ? backend.thread.count : picked
         do { index += step } while (index >= 0 && index < backend.thread.count && !isPickable(index))
@@ -818,7 +833,7 @@ Rectangle {
                     model: pane.picked >= 0
                         ? (backend.thread.get(pane.picked).type === "pending"
                            ? [qsTr("↑↓ move"), qsTr("x cancel"), qsTr("↵ retry"), qsTr("esc back to typing")]
-                           : [qsTr("↑↓ move"), qsTr("1–6 tapback"), qsTr("r reply"), qsTr("c copy"), qsTr("e edit"), qsTr("u unsend"), qsTr("esc back to typing")])
+                           : pane.pickHints(pane.pickedActions))
                         : pane.composing ? [qsTr("↵ send"), qsTr("⇧↵ new line"), qsTr("esc back to To")]
                         : [qsTr("↑ pick a message"), qsTr("⇧↵ new line"), qsTr("ctrl o attach"), qsTr("ctrl v paste image")]
                     delegate: Text {

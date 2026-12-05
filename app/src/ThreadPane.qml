@@ -14,14 +14,55 @@ Rectangle {
     property var pickedActions: ({})
     property var replyTo: null   // { guid, part, sender, text }
     property var editing: null   // { guid, part, text }
+    // ctrl n: the To row is up while people are being picked; a new chat's
+    // first message shows here until the Mac confirms it.
+    readonly property bool composing: backend.composing
+    readonly property bool newChat: !!backend.currentChatInfo.isNew
+    property int suggestion: 0
+    property bool navigated: false
+    property string shownChat: ""
     signal searchRequested(bool inChat)
     signal helpRequested()
     signal backRequested()
 
     function focusComposer() {
         picked = -1
-        if (backend.currentChat !== "")
+        if (backend.currentChat !== "" || composing)
             composer.forceActiveFocus()
+    }
+
+    function newMessage() {
+        backend.startCompose()
+        toField.text = ""
+        Qt.callLater(focusTo)
+    }
+
+    function focusTo() {
+        picked = -1
+        if (composing)
+            toField.forceActiveFocus()
+    }
+
+    // The highlighted suggestion, or what was typed as it is.
+    function pickRecipient() {
+        const list = backend.suggestions
+        const typed = toField.text.trim()
+        let error = ""
+        if (list.length && (typed || navigated)) {
+            const s = list[Math.max(0, Math.min(suggestion, list.length - 1))]
+            error = backend.addRecipient(s.handle, s.name)
+        } else if (typed) {
+            error = backend.addRecipient(typed, "")
+        } else {
+            return
+        }
+        if (error) {
+            toast(error)
+            return
+        }
+        toField.text = ""
+        suggestion = 0
+        navigated = false
     }
 
     function toast(message) {
@@ -117,6 +158,7 @@ Rectangle {
         let error = ""
         if (editing) error = backend.edit(editing.guid, editing.part, text)
         else if (replyTo) error = backend.sendReply(replyTo.guid, replyTo.part, text)
+        else if (composing) error = backend.sendCompose(text)
         else error = backend.sendText(text)
         if (error) {
             toast(error)
@@ -132,10 +174,14 @@ Rectangle {
     Connections {
         target: backend
         function onCurrentChatChanged() {
+            // Picking people moves between chats; what's typed stays.
+            const keep = backend.composing || pane.shownChat.startsWith("new:")
+            pane.shownChat = backend.currentChat
             pane.picked = -1
             pane.replyTo = null
             pane.editing = null
-            composer.text = ""
+            if (!keep)
+                composer.text = ""
             messages.stick = true
             Qt.callLater(messages.positionViewAtEnd)
         }
@@ -153,8 +199,8 @@ Rectangle {
 
     Text {
         anchors.centerIn: parent
-        visible: backend.currentChat === ""
-        text: qsTr("Pick a conversation · ctrl j / k")
+        visible: backend.currentChat === "" && !pane.composing
+        text: qsTr("Pick a conversation · ctrl j / k · ctrl n new")
         color: theme.muted
         font.family: theme.font
         font.pixelSize: 12
@@ -163,10 +209,126 @@ Rectangle {
     ColumnLayout {
         anchors.fill: parent
         spacing: 0
-        visible: backend.currentChat !== ""
+        visible: backend.currentChat !== "" || pane.composing
+
+        // To: who a new message goes to ---------------------------------------
+        RowLayout {
+            objectName: "toRow"
+            visible: pane.composing
+            Layout.fillWidth: true
+            Layout.leftMargin: 22
+            Layout.rightMargin: 22
+            Layout.topMargin: 14
+            Layout.bottomMargin: 14
+            spacing: 10
+
+            KeyChip {
+                visible: pane.narrow
+                Layout.alignment: Qt.AlignTop
+                text: "‹ esc"
+                onClicked: { backend.cancelCompose(); pane.focusComposer() }
+            }
+            Text {
+                Layout.alignment: Qt.AlignTop
+                topPadding: 6
+                text: qsTr("To:")
+                color: theme.muted
+                font.family: theme.font
+                font.pixelSize: 13
+            }
+            Flow {
+                id: chips
+                Layout.fillWidth: true
+                spacing: 6
+                Repeater {
+                    model: backend.recipients
+                    delegate: Rectangle {
+                        required property var modelData
+                        required property int index
+                        objectName: "recipientChip"
+                        implicitWidth: chipText.implicitWidth + 18
+                        implicitHeight: 28
+                        color: theme.selection
+                        border.color: theme.accent
+                        radius: Math.min(4, theme.radius)
+                        Text {
+                            id: chipText
+                            anchors.centerIn: parent
+                            text: modelData.name || modelData.handle
+                            color: theme.fg
+                            font.family: theme.font
+                            font.pixelSize: 12
+                        }
+                        TapHandler { onTapped: backend.removeRecipient(index) }
+                    }
+                }
+                TextInput {
+                    id: toField
+                    objectName: "toField"
+                    width: Math.min(chips.width, Math.max(200, contentWidth + 24))
+                    height: 28
+                    verticalAlignment: TextInput.AlignVCenter
+                    color: theme.fg
+                    selectionColor: theme.selection
+                    selectedTextColor: theme.fg
+                    font.family: theme.font
+                    font.pixelSize: 13
+                    clip: true
+                    enabled: !pane.blocked
+
+                    Text {
+                        anchors.verticalCenter: parent.verticalCenter
+                        visible: !toField.text && !toField.preeditText
+                        text: backend.recipients.length ? qsTr("Add someone else") : qsTr("Name, number or email")
+                        color: theme.muted
+                        font: toField.font
+                    }
+
+                    onTextChanged: {
+                        pane.suggestion = 0
+                        pane.navigated = false
+                        backend.searchRecipients(text)
+                    }
+
+                    Keys.onPressed: (event) => {
+                        const n = backend.suggestions.length
+                        if (event.key === Qt.Key_Down) {
+                            pane.suggestion = pane.navigated ? Math.min(pane.suggestion + 1, n - 1) : 0
+                            pane.navigated = n > 0
+                        } else if (event.key === Qt.Key_Up) {
+                            pane.suggestion = Math.max(pane.suggestion - 1, 0)
+                            pane.navigated = n > 0
+                        } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
+                            if (toField.text.trim() || pane.navigated) pane.pickRecipient()
+                            else if (backend.recipients.length) pane.focusComposer()
+                        } else if (event.key === Qt.Key_Tab) {
+                            if (toField.text.trim()) pane.pickRecipient()
+                            else if (backend.recipients.length) pane.focusComposer()
+                        } else if (event.text === "," && toField.text.trim()) {
+                            pane.pickRecipient()
+                        } else if (event.key === Qt.Key_Backspace && toField.text === "") {
+                            backend.removeRecipient(-1)
+                        } else if (event.key === Qt.Key_Escape) {
+                            if (toField.text) toField.text = ""
+                            else { backend.cancelCompose(); pane.focusComposer() }
+                        } else {
+                            return
+                        }
+                        event.accepted = true
+                    }
+                }
+            }
+            KeyChip {
+                visible: !pane.narrow
+                Layout.alignment: Qt.AlignTop
+                text: qsTr("esc cancel")
+                onClicked: { backend.cancelCompose(); pane.focusComposer() }
+            }
+        }
 
         // Header ------------------------------------------------------------
         RowLayout {
+            visible: !pane.composing
             Layout.fillWidth: true
             Layout.leftMargin: 22
             Layout.rightMargin: 22
@@ -254,6 +416,105 @@ Rectangle {
         Item {
             Layout.fillWidth: true
             Layout.fillHeight: true
+
+        Column {
+            anchors.centerIn: parent
+            spacing: 6
+            visible: backend.thread.count === 0 && (pane.composing || pane.newChat)
+            Text {
+                anchors.horizontalCenter: parent.horizontalCenter
+                text: qsTr("New message")
+                color: theme.fg2
+                font.family: theme.font
+                font.pixelSize: 14
+                font.bold: true
+            }
+            Text {
+                anchors.horizontalCenter: parent.horizontalCenter
+                text: backend.recipients.length === 0 ? qsTr("Type a name, number or email above")
+                    : backend.recipients.length > 1 ? qsTr("Sending starts a group with these people")
+                    : qsTr("Sending starts a conversation")
+                color: theme.muted
+                font.family: theme.font
+                font.pixelSize: 12
+            }
+        }
+
+        // People to add, under the To row.
+        Rectangle {
+            objectName: "suggestions"
+            z: 3
+            visible: pane.composing && toField.activeFocus && backend.suggestions.length > 0
+            anchors.top: parent.top
+            anchors.left: parent.left
+            anchors.leftMargin: 22
+            width: Math.min(parent.width - 44, 460)
+            height: suggestionColumn.implicitHeight + 2
+            color: theme.raised
+            border.color: theme.line
+            radius: Math.min(4, theme.radius)
+
+            Column {
+                id: suggestionColumn
+                x: 1
+                y: 1
+                width: parent.width - 2
+                Repeater {
+                    model: backend.suggestions
+                    delegate: Rectangle {
+                        required property var modelData
+                        required property int index
+                        readonly property bool current: index === pane.suggestion && (pane.navigated || toField.text.trim() !== "")
+                        width: suggestionColumn.width
+                        height: 46
+                        color: current ? theme.selection : "transparent"
+                        Rectangle { visible: parent.current; width: 3; height: parent.height; color: theme.accent }
+                        RowLayout {
+                            anchors.fill: parent
+                            anchors.leftMargin: 14
+                            anchors.rightMargin: 14
+                            spacing: 10
+                            ContactPhoto {
+                                size: 28
+                                photo1: modelData.photo || ""
+                                glyph: modelData.glyph || ""
+                                outline: theme.raised
+                            }
+                            ColumnLayout {
+                                Layout.fillWidth: true
+                                spacing: 1
+                                Text {
+                                    Layout.fillWidth: true
+                                    elide: Text.ElideRight
+                                    text: modelData.raw ? qsTr("Send to %1").arg(modelData.handle) : (modelData.name || modelData.handle)
+                                    color: theme.fg
+                                    font.family: theme.font
+                                    font.pixelSize: 13
+                                }
+                                Text {
+                                    Layout.fillWidth: true
+                                    visible: !modelData.raw && !!modelData.name
+                                    elide: Text.ElideRight
+                                    text: modelData.handle
+                                    color: theme.muted
+                                    font.family: theme.font
+                                    font.pixelSize: 11
+                                }
+                            }
+                        }
+                        TapHandler {
+                            onTapped: {
+                                pane.suggestion = index
+                                pane.navigated = true
+                                pane.pickRecipient()
+                                toField.forceActiveFocus()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         ListView {
             id: messages
             anchors.left: parent.left
@@ -478,8 +739,9 @@ Rectangle {
                                 x: composer.leftPadding
                                 y: composer.topPadding
                                 visible: composer.length === 0 && !composer.preeditText
-                                text: backend.currentChatInfo.sms ? qsTr("Text message to %1").arg(backend.currentChatInfo.name || "")
-                                                                  : qsTr("iMessage to %1").arg(backend.currentChatInfo.name || "")
+                                text: pane.composing && backend.recipients.length === 0 ? qsTr("Pick who it's to first")
+                                    : backend.currentChatInfo.sms ? qsTr("Text message to %1").arg(backend.currentChatInfo.name || "")
+                                    : qsTr("iMessage to %1").arg(backend.currentChatInfo.name || "")
                                 color: theme.muted
                                 font: composer.font
                             }
@@ -494,6 +756,9 @@ Rectangle {
                                     pane.submit(); event.accepted = true
                                 } else if (alt && event.key === Qt.Key_Up) {
                                     pane.movePick(-1); event.accepted = true
+                                } else if (event.key === Qt.Key_Escape && pane.composing && !pane.replyTo && !pane.editing) {
+                                    pane.focusTo()
+                                    event.accepted = true
                                 } else if (event.key === Qt.Key_Escape) {
                                     if (pane.replyTo || pane.editing) {
                                         if (pane.editing) composer.text = ""
@@ -551,6 +816,7 @@ Rectangle {
                         ? (backend.thread.get(pane.picked).type === "pending"
                            ? [qsTr("↑↓ move"), qsTr("x cancel"), qsTr("↵ retry"), qsTr("esc back to typing")]
                            : [qsTr("1–6 tapback"), qsTr("r reply"), qsTr("e edit"), qsTr("u unsend"), qsTr("y copy"), qsTr("esc back to typing")])
+                        : pane.composing ? [qsTr("↵ send"), qsTr("⇧↵ new line"), qsTr("esc back to To")]
                         : [qsTr("↑ edit last"), qsTr("alt ↑↓ pick a message"), qsTr("⇧↵ new line"), qsTr("ctrl o attach"), qsTr("ctrl v paste image")]
                     delegate: Text {
                         required property string modelData

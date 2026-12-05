@@ -72,11 +72,12 @@ public final class MCPServer {
                  ("annotations", .object([("readOnlyHint", .bool(true))])),
                  ("inputSchema", schema([]))]),
         .object([("name", .string("send_message")),
-                 ("description", .string("Send a text, or a file by its path on the Mac, to an existing conversation through Messages. Waits until the message appears in the Messages database.")),
+                 ("description", .string("Send a text, or a file by its path on the Mac, through Messages: to an existing conversation, or to one person or several, starting the conversation (a group for several) when there isn't one. Several people who already have a group with exactly them get that group. Waits until the message appears in the Messages database.")),
                  ("annotations", .object([("readOnlyHint", .bool(false)), ("destructiveHint", .bool(false))])),
-                 ("inputSchema", schema([("to", prop("string", "Chat id, phone number, email or contact name")),
+                 ("inputSchema", schema([("to", prop("string", "Chat id; or a phone number, email or contact name; several people separated by commas for a group")),
                                          ("text", prop("string", "Text to send")),
-                                         ("file_path", prop("string", "Absolute path of a file on the Mac to send")),
+                                         ("file_path", prop("string", "Absolute path of a file on the Mac to send (existing conversations only)")),
+                                         ("allow_sms", prop("boolean", "Starting a conversation with someone not on iMessage: send it as a text message (SMS/RCS) instead of refusing")),
                                          ("client_id", prop("string", "Optional idempotency key: a retry with the same key never sends twice"))], required: ["to"]))]),
     ]
 
@@ -94,7 +95,7 @@ public final class MCPServer {
             return ok(.object([("protocolVersion", .string(pv)),
                                ("capabilities", .object([("tools", .object([("listChanged", .bool(false))]))])),
                                ("serverInfo", .object([("name", .string("banterd")), ("version", .string(BanterVersion.version))])),
-                               ("instructions", .string("Messages on this Mac. Read tools are passive. send_message needs approval."))]))
+                               ("instructions", .string("Messages on this Mac. Read tools are passive. send_message needs approval; it also starts new conversations and groups."))]))
         case "notifications/initialized", "notifications/cancelled": return nil
         case "ping": return ok(.object([]))
         case "tools/list": return ok(.object([("tools", .array(Self.tools))]))
@@ -167,6 +168,23 @@ public final class MCPServer {
         throw BanterError.notFound("no conversation with \(who)")
     }
 
+    /// A phone number or email as given, or the one handle of the one contact a name matches:
+    /// the handle they already talk on, else their first phone number.
+    func handle(for who: String, _ s: MessageStore) throws -> String {
+        if let h = Handles.normalize(who) { return h }
+        let found = contacts.search(who, limit: 5)
+        guard !found.isEmpty else { throw BanterError.notFound("no contact matches \(who)") }
+        guard found.count == 1, let c = found.first else {
+            throw BanterError.bad("\(found.count) contacts match \(who): give a phone number or email")
+        }
+        let handles = c.handles.compactMap(Handles.normalize)
+        if let talked = handles.first(where: { ((try? s.findChat(handles: [$0])) ?? nil) != nil }) { return talked }
+        guard let first = handles.first(where: { !$0.contains("@") }) ?? handles.first else {
+            throw BanterError.notFound("\(c.name) has no phone number or email")
+        }
+        return first
+    }
+
     func call(_ name: String, _ a: JSON) throws -> JSON {
         switch name {
         case "list_chats":
@@ -237,19 +255,41 @@ public final class MCPServer {
         case "check_access":
             return text(Doctor(paths: paths).report())
         case "send_message":
-            guard let to = a["to"]?.string else { throw BanterError.bad("to is required") }
+            let to: [String]
+            if let list = a["to"]?.array { to = list.compactMap { $0.string } }
+            else if let one = a["to"]?.string { to = one.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty } }
+            else { throw BanterError.bad("to is required") }
+            guard !to.isEmpty else { throw BanterError.bad("to is required") }
             let s = try db()
-            let chat = try resolveChat(s, to)
             let cid = a["client_id"]?.string ?? UUID().uuidString
+            let body = a["text"]?.string ?? ""
+            let path = a["file_path"]?.string ?? ""
+            guard !body.isEmpty || !path.isEmpty else { throw BanterError.bad("give text or file_path") }
+            // One chat id, or one person with a conversation already: as before.
+            var chat: String?
+            if to.count == 1 { chat = try? resolveChat(s, to[0]) }
+            var handles: [String] = []
+            if chat == nil {
+                handles = try to.map { try handle(for: $0, s) }
+                chat = try s.findChat(handles: try Handles.parse(handles))
+            }
             var results: [JSON] = []
-            if let path = a["file_path"]?.string, !path.isEmpty {
+            if !path.isEmpty {
+                guard let chat else { throw BanterError.bad("files go to existing conversations: send text first to start this one") }
                 results.append(try writes.sendLocalFile(chat: chat, path: path, clientID: cid + "-file"))
             }
-            if let t = a["text"]?.string, !t.isEmpty {
-                results.append(try writes.sendText(chat: chat, text: t, clientID: cid))
+            var started = false
+            if !body.isEmpty {
+                if let chat {
+                    results.append(try writes.sendText(chat: chat, text: body, clientID: cid))
+                } else {
+                    let r = try writes.createChat(to: handles, text: body, clientID: cid, allowSMS: a["allow_sms"]?.bool ?? false)
+                    chat = r["chat"]?["chat"]?.string
+                    started = r["created"]?.bool ?? false
+                    results.append(r)
+                }
             }
-            guard !results.isEmpty else { throw BanterError.bad("give text or file_path") }
-            return text(.object([("chat", .string(chat)), ("sent", .array(results.map { r in
+            return text(.object([("chat", .str(chat)), ("started", .bool(started)), ("sent", .array(results.map { r in
                 .object([("state", r["state"] ?? .null), ("message", r["message"].map(brief) ?? .null)])
             }))]))
         default:

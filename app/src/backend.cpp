@@ -51,13 +51,15 @@ QString durationText(double seconds) {
     return QString("%1:%2").arg(s / 60).arg(s % 60, 2, 10, QChar('0'));
 }
 
-const QStringList WriteMethods{"send.text", "send.file", "react", "reply", "edit", "unsend", "chat.markRead"};
+const QStringList WriteMethods{"send.text", "send.file", "chat.create", "react", "reply", "edit", "unsend", "chat.markRead"};
 
 int deadlineSeconds(const QString &method) {
     if (method == "send.file")
         return 60;
     if (method == "send.text" || method == "reply")
         return 15;
+    if (method == "chat.create")
+        return 20;
     return 10;
 }
 
@@ -583,7 +585,25 @@ void Backend::rebuildChats() {
 
 void Backend::rebuildCurrentInfo() {
     QVariantMap info;
-    if (!m_currentChat.isEmpty()) {
+    if (m_currentChat.startsWith("new:")) {
+        QStringList names;
+        QJsonArray participants;
+        for (const QVariantMap &r : m_recipients) {
+            names << (r.value("name").toString().isEmpty() ? r.value("handle").toString()
+                                                          : (m_recipients.size() > 1 ? firstName(r.value("name").toString())
+                                                                                     : r.value("name").toString()));
+            participants << QJsonObject{{"handle", r.value("handle").toString()}, {"contact_id", r.value("contactId").toString()},
+                                        {"name", r.value("name").toString()}, {"photo_hash", r.value("photoHash").toString()}};
+        }
+        const bool group = m_recipients.size() > 1;
+        QJsonObject chat{{"chat", m_currentChat}, {"name", names.join(", ")}, {"is_group", group}, {"participants", participants},
+                         {"service", "iMessage"}, {"photo", QJsonObject{{"kind", group ? "none" : "contact"},
+                                                                        {"hash", m_recipients.isEmpty() ? QString() : m_recipients.first().value("photoHash").toString()}}}};
+        info = chatRow(chat);
+        info["subtitle"] = group ? tr("New group · %n people", "", int(m_recipients.size()) + 1) : tr("New message");
+        info["isNew"] = true;
+        info["unreadElsewhere"] = unreadTotal();
+    } else if (!m_currentChat.isEmpty()) {
         const QJsonObject chat = m_store->chat(m_currentChat);
         info = chatRow(chat);
         const QJsonArray participants = chat.value("participants").toArray();
@@ -851,7 +871,7 @@ QList<QVariantMap> Backend::threadRows() const {
 
     // Sends the Mac hasn't confirmed: queued offline, held, in flight or failed.
     for (const OutboxItem &item : outbox) {
-        if (item.method != "send.text" && item.method != "reply" && item.method != "send.file")
+        if (item.method != "send.text" && item.method != "reply" && item.method != "send.file" && item.method != "chat.create")
             continue;
         if (m_matched.contains(item.clientId))
             continue;
@@ -936,6 +956,17 @@ bool Backend::hasMore() const {
 }
 
 void Backend::openChat(const QString &guid) {
+    if (m_composing || !m_recipients.isEmpty()) {
+        m_composing = false;
+        m_recipients.clear();
+        m_suggestions.clear();
+        emit composeChanged();
+        emit suggestionsChanged();
+    }
+    setCurrentChat(guid);
+}
+
+void Backend::setCurrentChat(const QString &guid) {
     if (guid != m_currentChat) {
         if (m_typingSent)
             setTyping(false);
@@ -945,10 +976,10 @@ void Backend::openChat(const QString &guid) {
         rebuildThread();
         rebuildCurrentInfo();
         emit typingChanged();
-        if (m_live && !guid.isEmpty())
+        if (m_live && !guid.isEmpty() && !guid.startsWith("new:"))
             loadPage(guid, -1);
     }
-    if (guid.isEmpty())
+    if (guid.isEmpty() || guid.startsWith("new:"))
         return;
     m_notifier->dismiss(guid);
     if (m_windowActive && m_store->chat(guid).value("unread").toInt() > 0)
@@ -981,7 +1012,7 @@ QString Backend::nextUnread() const {
 }
 
 void Backend::togglePin(const QString &guid) {
-    if (!guid.isEmpty())
+    if (!guid.isEmpty() && !guid.startsWith("new:"))
         m_store->setLocalPinned(guid, !m_store->localPinned(guid));
 }
 
@@ -1130,6 +1161,22 @@ void Backend::finishWrite(const QString &clientId, const QJsonValue &result, con
                 m_store->upsertChat(chat);
             }
         }
+        if (item.method == "chat.create") {
+            // The chat the first message started (or found): into the list, and
+            // open in place of the new message if that is still what's shown.
+            QJsonObject chat = result.toObject().value("chat").toObject();
+            const QString guid = chat.value("chat").toString();
+            if (!guid.isEmpty()) {
+                if (chat.value("last_message").toObject().isEmpty() && !message.isEmpty())
+                    chat["last_message"] = message;
+                m_store->upsertChat(chat);
+                if (m_currentChat == item.chat) {
+                    m_recipients.clear();
+                    setCurrentChat(guid);
+                    emit composeChanged();
+                }
+            }
+        }
         if (item.method == "chat.markRead") {
             const QJsonObject answered = result.toObject().value("chat").toObject();
             QJsonObject chat = answered.isEmpty() ? m_store->chat(item.chat) : answered;
@@ -1150,6 +1197,15 @@ void Backend::finishWrite(const QString &clientId, const QJsonValue &result, con
         m_matched.remove(clientId);
         m_store->updateOutbox(clientId, "failed",
                               tr("Messages didn't confirm it. Check on %1 before trying again.").arg(m_config.host));
+    } else if (error.kind == "refused" && item.method == "chat.create") {
+        // Not on iMessage: ↵ on the failed message sends it as a text message,
+        // as Messages offers, with the same client_id.
+        if (error.data.value("reason").toString() == "not_imessage" && error.data.value("sms_available").toBool()) {
+            QJsonObject params = item.params;
+            params["allow_sms"] = true;
+            m_store->setOutboxParams(clientId, params);
+        }
+        m_store->updateOutbox(clientId, "failed", describeCreateError(item, error));
     } else if (error.kind == "refused") {
         m_matched.remove(clientId);
         m_store->updateOutbox(clientId, "failed",
@@ -1172,6 +1228,18 @@ QString Backend::sendTextTo(const QString &chat, const QString &text) {
     const QString trimmed = text.trimmed();
     if (chat.isEmpty() || trimmed.isEmpty())
         return {};
+    if (chat.startsWith("new:")) {
+        // The chat doesn't exist until its first message lands on the Mac.
+        for (const OutboxItem &item : m_store->outbox(chat))
+            if (item.method == "chat.create" && item.state != "failed")
+                return tr("Wait for the first message to start this chat.");
+        if (m_recipients.isEmpty())
+            return tr("Add someone to send to first.");
+        QStringList handles;
+        for (const QVariantMap &r : m_recipients)
+            handles << r.value("handle").toString();
+        return enqueue("chat.create", chat, {{"to", QJsonArray::fromStringList(handles)}, {"text", trimmed}});
+    }
     return enqueue("send.text", chat, {{"chat", chat}, {"text", trimmed}});
 }
 
@@ -1237,6 +1305,8 @@ QString Backend::sendFile(const QString &path) {
     const QFileInfo info(path);
     if (m_currentChat.isEmpty())
         return tr("Open a chat first.");
+    if (m_currentChat.startsWith("new:"))
+        return tr("Send a message first to start this chat, then the photo.");
     if (!info.isFile() || !info.isReadable())
         return tr("Can't read %1").arg(info.fileName());
     return enqueue("send.file", m_currentChat,
@@ -1266,6 +1336,8 @@ bool Backend::clipboardHasImage() const {
 QString Backend::attachFile() {
     if (m_currentChat.isEmpty())
         return tr("Open a chat first.");
+    if (m_currentChat.startsWith("new:"))
+        return tr("Send a message first to start this chat, then the photo.");
     if (!m_picker) {
         m_picker = new PortalPicker(this);
         connect(m_picker, &PortalPicker::picked, this, [this](const QStringList &paths) {
@@ -1282,7 +1354,7 @@ QString Backend::attachFile() {
 }
 
 void Backend::setTyping(bool on) {
-    if (on == m_typingSent || m_currentChat.isEmpty() || capability("typing.set") != "ok")
+    if (on == m_typingSent || m_currentChat.isEmpty() || m_currentChat.startsWith("new:") || capability("typing.set") != "ok")
         return;
     m_typingSent = on;
     m_connection->request("typing.set", {{"chat", m_currentChat}, {"on", on}});
@@ -1416,6 +1488,325 @@ void Backend::copyText(const QString &text) {
         if (m_notice == tr("Copied"))
             setNotice({});
     });
+}
+
+// New messages -----------------------------------------------------------------
+
+QString Backend::normalizeHandle(const QString &raw) {
+    QString s = raw.trimmed();
+    for (const QString &scheme : {QStringLiteral("tel:"), QStringLiteral("mailto:"), QStringLiteral("sms:"), QStringLiteral("imessage:")})
+        if (s.startsWith(scheme, Qt::CaseInsensitive))
+            s = s.mid(scheme.size());
+    if (s.isEmpty())
+        return {};
+    if (s.contains('@')) {
+        const QStringList halves = s.split('@');
+        static const QRegularExpression bad("[\\s,;]");
+        if (halves.size() != 2 || halves[0].isEmpty() || !halves[1].contains('.') || halves[1].startsWith('.')
+            || halves[1].endsWith('.') || bad.match(s).hasMatch())
+            return {};
+        return s.toLower();
+    }
+    static const QRegularExpression phone("^\\+?[0-9 ().\\-\\x{00A0}]+$");
+    if (!phone.match(s).hasMatch())
+        return {};
+    QString digits;
+    for (const QChar c : s)
+        if (c.isDigit())
+            digits += c;
+    if (s.startsWith('+'))
+        return digits.size() >= 7 && digits.size() <= 15 ? "+" + digits : QString();
+    if (digits.size() >= 3 && digits.size() <= 6)
+        return digits;
+    if (digits.size() == 10)
+        return "+1" + digits;
+    if (digits.size() == 11 && digits.startsWith('1'))
+        return "+" + digits;
+    if (digits.size() > 11 && digits.size() <= 15)
+        return "+" + digits;
+    return {};
+}
+
+QString Backend::handleKey(const QString &handle) {
+    if (handle.contains('@'))
+        return handle.trimmed().toLower();
+    QString digits;
+    for (const QChar c : handle)
+        if (c.isDigit())
+            digits += c;
+    return digits.size() > 10 ? digits.right(10) : digits;
+}
+
+QString Backend::knownChatWith(const QStringList &handles) const {
+    QSet<QString> want;
+    for (const QString &h : handles)
+        want.insert(handleKey(h));
+    if (want.isEmpty())
+        return {};
+    // The mirror lists chats newest first, so the first match is the one in use.
+    for (const QJsonObject &chat : m_store->chats()) {
+        if (chat.value("is_group").toBool() != (want.size() > 1))
+            continue;
+        QSet<QString> have;
+        for (const auto &p : chat.value("participants").toArray())
+            have.insert(handleKey(p.toObject().value("handle").toString()));
+        if (have == want)
+            return chat.value("chat").toString();
+    }
+    return {};
+}
+
+QVariantList Backend::recipients() const {
+    QVariantList list;
+    for (const QVariantMap &r : m_recipients)
+        list << r;
+    return list;
+}
+
+QString Backend::newChatKey() const {
+    QStringList keys;
+    for (const QVariantMap &r : m_recipients)
+        keys << handleKey(r.value("handle").toString());
+    keys.sort();
+    return "new:" + keys.join(',');
+}
+
+void Backend::startCompose() {
+    if (!m_composing)
+        m_beforeCompose = m_currentChat.startsWith("new:") ? QString() : m_currentChat;
+    m_composing = true;
+    m_recipients.clear();
+    m_recipientQuery.clear();
+    m_contactMatches.clear();
+    setCurrentChat({});
+    emit composeChanged();
+    buildSuggestions();
+}
+
+void Backend::cancelCompose() {
+    const QString back = m_beforeCompose;
+    m_beforeCompose.clear();
+    openChat(back);
+}
+
+void Backend::updateComposeTarget() {
+    QStringList handles;
+    for (const QVariantMap &r : m_recipients)
+        handles << r.value("handle").toString();
+    const int generation = ++m_findGeneration;
+    if (handles.isEmpty()) {
+        setCurrentChat({});
+        return;
+    }
+    const QString known = knownChatWith(handles);
+    setCurrentChat(known.isEmpty() ? newChatKey() : known);
+    rebuildCurrentInfo();
+    // The Mac knows every chat, not just the ones mirrored here.
+    if (!known.isEmpty() || !m_live)
+        return;
+    m_connection->request("chats.find", {{"to", QJsonArray::fromStringList(handles)}},
+                          [this, generation](const QJsonValue &result, const RpcError &error) {
+                              if (!error.isNull() || generation != m_findGeneration || !m_composing)
+                                  return;
+                              const QJsonObject chat = result.toObject().value("chat").toObject();
+                              if (chat.value("chat").toString().isEmpty())
+                                  return;
+                              m_store->upsertChat(chat);
+                              setCurrentChat(chat.value("chat").toString());
+                          });
+}
+
+QString Backend::addRecipient(const QString &raw, const QString &name) {
+    const QString handle = normalizeHandle(raw);
+    if (handle.isEmpty())
+        return tr("“%1” isn't a phone number or email.").arg(raw.trimmed());
+    for (const QVariantMap &r : m_recipients)
+        if (handleKey(r.value("handle").toString()) == handleKey(handle))
+            return {};
+    QVariantMap recipient{{"handle", handle}, {"name", name}, {"contactId", QString()}, {"photoHash", QString()}};
+    // Who it is, when banter knows: from a chat's participants or Contacts.
+    for (const QVariant &value : m_suggestions) {
+        const QVariantMap s = value.toMap();
+        if (handleKey(s.value("handle").toString()) == handleKey(handle) && !s.value("name").toString().isEmpty()) {
+            recipient["name"] = s.value("name");
+            recipient["contactId"] = s.value("contactId");
+            recipient["photoHash"] = s.value("photoHash");
+            break;
+        }
+    }
+    if (recipient.value("name").toString().isEmpty()) {
+        for (const QJsonObject &chat : m_store->chats())
+            for (const auto &p : chat.value("participants").toArray()) {
+                const QJsonObject person = p.toObject();
+                if (handleKey(person.value("handle").toString()) == handleKey(handle) && !person.value("name").toString().isEmpty()) {
+                    recipient["name"] = person.value("name").toString();
+                    recipient["contactId"] = person.value("contact_id").toString();
+                    recipient["photoHash"] = person.value("photo_hash").toString();
+                }
+            }
+    }
+    m_recipients << recipient;
+    m_recipientQuery.clear();
+    emit composeChanged();
+    updateComposeTarget();
+    buildSuggestions();
+    return {};
+}
+
+void Backend::removeRecipient(int index) {
+    if (m_recipients.isEmpty())
+        return;
+    if (index < 0 || index >= m_recipients.size())
+        index = int(m_recipients.size()) - 1;
+    m_recipients.removeAt(index);
+    emit composeChanged();
+    updateComposeTarget();
+    buildSuggestions();
+}
+
+void Backend::searchRecipients(const QString &query) {
+    m_recipientQuery = query;
+    m_contactMatches.clear();
+    buildSuggestions();
+    const QString q = query.trimmed();
+    if (!m_live || q.size() < 2)
+        return;
+    const int generation = ++m_recipientGeneration;
+    m_connection->request("contacts.search", {{"query", q}, {"limit", 8}},
+                          [this, generation](const QJsonValue &result, const RpcError &error) {
+                              if (!error.isNull() || generation != m_recipientGeneration)
+                                  return;
+                              m_contactMatches.clear();
+                              for (const auto &value : result.toObject().value("contacts").toArray()) {
+                                  const QJsonObject c = value.toObject();
+                                  for (const auto &h : c.value("handles").toArray())
+                                      m_contactMatches << QVariantMap{{"handle", h.toString()},
+                                                                      {"name", c.value("name").toString()},
+                                                                      {"contactId", c.value("contact_id").toString()},
+                                                                      {"photoHash", c.value("photo_hash").toString()}};
+                              }
+                              buildSuggestions();
+                          });
+}
+
+void Backend::buildSuggestions() {
+    QVariantList list;
+    QSet<QString> seen;
+    for (const QVariantMap &r : m_recipients)
+        seen.insert(handleKey(r.value("handle").toString()));
+    const QString q = m_recipientQuery.trimmed();
+    const QString needle = Store::normalize(q);
+    QString qDigits;
+    for (const QChar c : q)
+        if (c.isDigit())
+            qDigits += c;
+    static const QRegularExpression letter("\\p{L}");
+    const bool numeric = qDigits.size() >= 3 && !letter.match(q).hasMatch();
+    auto matches = [&](const QString &name, const QString &handle) {
+        if (needle.isEmpty())
+            return true;
+        if (Store::normalize(name).contains(needle) || Store::normalize(handle).contains(needle))
+            return true;
+        QString digits;
+        for (const QChar c : handle)
+            if (c.isDigit())
+                digits += c;
+        return numeric && digits.contains(qDigits);
+    };
+    auto add = [&](const QString &handle, const QString &name, const QString &contactId, const QString &photoHash) {
+        const QString key = handleKey(handle);
+        if (key.isEmpty() || seen.contains(key) || list.size() >= 8)
+            return;
+        seen.insert(key);
+        list << QVariantMap{{"handle", handle}, {"name", name}, {"contactId", contactId}, {"photoHash", photoHash},
+                            {"photo", photoFor(contactId, {}, photoHash)}, {"raw", false},
+                            {"glyph", name.isEmpty() ? QStringLiteral("?") : name.left(1).toUpper()}};
+    };
+    // A number or email typed out comes first, as Messages offers it.
+    const QString typed = normalizeHandle(q);
+    if (!typed.isEmpty() && !seen.contains(handleKey(typed))) {
+        QString known;
+        for (const QJsonObject &chat : m_store->chats())
+            for (const auto &p : chat.value("participants").toArray())
+                if (known.isEmpty() && handleKey(p.toObject().value("handle").toString()) == handleKey(typed))
+                    known = p.toObject().value("name").toString();
+        list << QVariantMap{{"handle", typed}, {"name", known}, {"contactId", QString()}, {"photoHash", QString()},
+                            {"photo", QString()}, {"raw", known.isEmpty()}, {"glyph", QStringLiteral("+")}};
+        seen.insert(handleKey(typed));
+    }
+    // People from the chats banter knows, most recent first, then Contacts.
+    for (const QJsonObject &chat : m_store->chats())
+        for (const auto &p : chat.value("participants").toArray()) {
+            const QJsonObject person = p.toObject();
+            const QString name = person.value("name").toString();
+            const QString handle = person.value("handle").toString();
+            if (name.isEmpty() && needle.isEmpty())
+                continue; // unknown numbers only when asked for
+            if (matches(name, handle))
+                add(handle, name, person.value("contact_id").toString(), person.value("photo_hash").toString());
+        }
+    for (const QVariantMap &c : m_contactMatches)
+        add(c.value("handle").toString(), c.value("name").toString(), c.value("contactId").toString(), c.value("photoHash").toString());
+    if (needle.isEmpty())
+        while (list.size() > 6)
+            list.removeLast();
+    m_suggestions = list;
+    emit suggestionsChanged();
+}
+
+QString Backend::sendCompose(const QString &text) {
+    const QString trimmed = text.trimmed();
+    if (trimmed.isEmpty())
+        return {};
+    if (m_recipients.isEmpty())
+        return tr("Add someone to send to first.");
+    if (!m_currentChat.isEmpty() && !m_currentChat.startsWith("new:")) {
+        // They already have a chat: this is a plain message in it.
+        const QString error = sendTextTo(m_currentChat, trimmed);
+        if (error.isEmpty()) {
+            m_composing = false;
+            m_recipients.clear();
+            emit composeChanged();
+        }
+        return error;
+    }
+    QStringList handles;
+    for (const QVariantMap &r : m_recipients)
+        handles << r.value("handle").toString();
+    const QString key = newChatKey();
+    setCurrentChat(key);
+    const QString error = enqueue("chat.create", key, {{"to", QJsonArray::fromStringList(handles)}, {"text", trimmed}});
+    if (error.isEmpty()) {
+        // Picking is over: the header shows who it's to until the chat lands.
+        m_composing = false;
+        m_suggestions.clear();
+        emit composeChanged();
+        emit suggestionsChanged();
+        rebuildCurrentInfo();
+    }
+    return error;
+}
+
+QString Backend::describeCreateError(const OutboxItem &item, const RpcError &error) const {
+    const QString reason = error.data.value("reason").toString();
+    if (reason == "not_imessage")
+        return tr("Not everyone here has iMessage. ↵ on it to send as a text message.");
+    if (reason == "draft_open")
+        return tr("Messages on %1 has a New Message open. Send or delete it there, then ↵ to retry.").arg(m_config.host);
+    if (reason == "not_registered") {
+        const QJsonArray to = item.params.value("to").toArray();
+        QStringList who;
+        for (const auto &index : error.data.value("unreachable").toArray()) {
+            const QString handle = to.at(index.toInt()).toString();
+            QString name = handle;
+            for (const QVariantMap &r : m_recipients)
+                if (handleKey(r.value("handle").toString()) == handleKey(handle) && !r.value("name").toString().isEmpty())
+                    name = r.value("name").toString();
+            who << name;
+        }
+        return tr("Messages can't reach %1 by iMessage or text message.").arg(who.join(", "));
+    }
+    return error.message.isEmpty() ? tr("Messages refused it.") : error.message;
 }
 
 // Photos and attachments ----------------------------------------------------

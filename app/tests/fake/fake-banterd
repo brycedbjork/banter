@@ -30,7 +30,7 @@ import sys
 import time
 
 CHUNK = 192 * 1024
-ALL_OK = {m: "ok" for m in ["send.text", "send.file", "react", "reply", "edit", "unsend",
+ALL_OK = {m: "ok" for m in ["send.text", "send.file", "chat.create", "react", "reply", "edit", "unsend",
                             "chat.markRead", "typing.set"]}
 
 
@@ -43,6 +43,7 @@ PEOPLE = {
     "lena": ("Lena Fischer", "lena.fischer@example.com", ("#d8b090", "#f5d6bd", "#c9a14a", "#b07a8f")),
     "sam": ("Sam Ortiz", "+14155550144", ("#9a6b4f", "#d49c78", "#3b2a20", "#8aa59b")),
     "saul": ("Saul Navarro", "+14155550155", None),
+    "noor": ("Noor Haddad", "noor.haddad@example.com", ("#b98563", "#ecc2a0", "#24160f", "#a58bb5")),
 }
 
 
@@ -248,7 +249,19 @@ class Fake:
             return {"status": "ok", "hash": photo["hash"], "mime": photo["mime"], "data": photo["data"]}
         if method == "typing.set":
             return {"state": "best_effort"}
-        if method in ("send.text", "send.file", "react", "reply", "edit", "unsend", "chat.markRead",
+        if method == "chats.find":
+            guid = self.find_chat([normalize(h) for h in params.get("to") or []])
+            return {"chat": self.chat_object(guid) if guid else None}
+        if method == "contacts.search":
+            q = fold(params.get("query", "")).strip()
+            out = []
+            for key, (name, handle, _) in PEOPLE.items():
+                if q and (q in fold(name) or q in handle.lower()):
+                    who = person(key)
+                    out.append({"contact_id": who["contact_id"], "name": name, "handles": [handle],
+                                "photo_hash": who["photo_hash"]})
+            return {"contacts": out[:params.get("limit", 10)]}
+        if method in ("send.text", "send.file", "chat.create", "react", "reply", "edit", "unsend", "chat.markRead",
                       "send.file.chunk"):
             return self.write_method(method, params, req)
         raise Err("bad_request", "unknown method " + str(method), -32601)
@@ -279,8 +292,54 @@ class Fake:
             os._exit(0)
         return result
 
+    def find_chat(self, handles):
+        want = {handle_key(h) for h in handles if h}
+        if not want:
+            return None
+        for guid, c in self.s["chats"].items():
+            if c["is_group"] == (len(want) > 1) and {handle_key(x["handle"]) for x in c["participants"]} == want:
+                return guid
+        return None
+
+    def create_chat(self, p):
+        handles = [normalize(h) for h in p.get("to") or []]
+        if not handles or not all(handles):
+            raise Err("bad_request", "to needs phone numbers or emails", -32602)
+        # Made-up rules: an "unreachable" address has neither iMessage nor SMS,
+        # and a +1 555 number only takes text messages.
+        bad = [i for i, h in enumerate(handles) if h.startswith("unreachable")]
+        if bad:
+            raise Err("refused", "Messages can't reach them", data={"reason": "not_registered", "unreachable": bad})
+        sms = any(h.startswith("+1555") for h in handles)
+        if sms and not p.get("allow_sms"):
+            raise Err("refused", "not everyone has iMessage",
+                      data={"reason": "not_imessage", "sms_available": True, "service": "SMS"})
+        guid = self.find_chat(handles)
+        created = guid is None
+        if created:
+            service = "SMS" if sms else "iMessage"
+            group = len(handles) > 1
+            self.s["rowid"] += 1
+            guid = "%s;%s;new-%d" % (service, "+" if group else "-", self.s["rowid"])
+            participants = []
+            for h in handles:
+                key = next((k for k, v in PEOPLE.items() if handle_key(v[1]) == handle_key(h)), None)
+                participants.append(person(key) if key else
+                                    {"handle": h, "contact_id": "handle:" + h, "name": None, "photo_hash": None})
+            photo = {"kind": "none", "hash": None}
+            if not group and participants[0]["photo_hash"]:
+                photo = {"kind": "contact", "hash": participants[0]["photo_hash"]}
+            self.s["chats"][guid] = {"chat": guid, "service": service, "is_group": group, "name": None,
+                                     "participants": participants, "photo": photo, "unread": 0,
+                                     "last_read": self.now(), "pinned": False}
+        m = self.new_message(guid, True, p.get("text"))
+        self.added(m)
+        return {"state": "confirmed", "created": created, "chat": self.chat_object(guid), "message": m}
+
     def perform(self, method, p):
         msgs = self.s["messages"]
+        if method == "chat.create":
+            return self.create_chat(p)
         if method in ("send.text", "reply"):
             if p.get("chat") not in self.s["chats"]:
                 raise Err("not_found", "no such chat")
@@ -436,6 +495,27 @@ class Err(Exception):
 def fold(s):
     import unicodedata
     return "".join(c for c in unicodedata.normalize("NFD", s) if unicodedata.category(c) != "Mn").casefold()
+
+
+def normalize(raw):
+    s = (raw or "").strip()
+    if "@" in s:
+        return s.lower() if "." in s.split("@")[-1] else None
+    d = "".join(c for c in s if c.isdigit())
+    if s.startswith("+"):
+        return "+" + d if 7 <= len(d) <= 15 else None
+    if len(d) == 10:
+        return "+1" + d
+    if len(d) == 11 and d.startswith("1"):
+        return "+" + d
+    return d if 3 <= len(d) <= 6 else None
+
+
+def handle_key(h):
+    if "@" in h:
+        return h.lower()
+    d = "".join(c for c in h if c.isdigit())
+    return d[-10:]
 
 
 def person(key):

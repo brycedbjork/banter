@@ -158,11 +158,15 @@ public final class AppleScriptSender: MessageSender {
 /// Messages' accessibility tree, as Beeper's platform-imessage (MIT) reads it on Tahoe.
 public final class AXMessagesUI: MessagesUI {
     public typealias Element = AXUIElement
+    let newMessageTitle: String
+    let toLabel: String
     let typingStrings: [String]
     let typingWithNamePrefix: String?
     let replyTranscriptLabel: String?
 
-    public init(strings: [String: String] = [:]) {
+    public init(strings: [String: String] = [:], messages: MessagesStrings = MessagesStrings()) {
+        newMessageTitle = messages.newMessage
+        toLabel = messages.to
         typingStrings = [strings["contact.typing.message"]].compactMap { $0 }
         typingWithNamePrefix = strings["contact.typing.message.with.name"].map { $0.components(separatedBy: "%@").first ?? "" }
         replyTranscriptLabel = strings["group.reply.collection"]
@@ -351,6 +355,10 @@ public final class AXMessagesUI: MessagesUI {
         return ""
     }
 
+    public func placeholder(_ el: AXUIElement) -> String {
+        (attr(el, "AXPlaceholderValue") as String?) ?? ""
+    }
+
     public func setValue(_ el: AXUIElement, _ s: String) throws {
         let r = AXUIElementSetAttributeValue(el, kAXValueAttribute as CFString, s as CFString)
         guard r == .success else { throw BanterError("internal", "Messages UI: couldn't set the field: \(Self.name(r))") }
@@ -401,6 +409,55 @@ public final class AXMessagesUI: MessagesUI {
     }
 
     public func sleep(_ seconds: TimeInterval) { Thread.sleep(forTimeInterval: seconds) }
+
+    static func bidiStripped(_ s: String) -> String {
+        s.replacingOccurrences(of: "\u{200E}", with: "").replacingOccurrences(of: "\u{200F}", with: "").trimmingCharacters(in: .whitespaces)
+    }
+
+    func findAll(_ root: AXUIElement, limit: Int = 600, _ match: (AXUIElement) -> Bool) -> [AXUIElement] {
+        var out: [AXUIElement] = []
+        var queue = [root]
+        var seen = 0
+        while !queue.isEmpty, seen < limit {
+            let el = queue.removeFirst()
+            seen += 1
+            if match(el) { out.append(el) }
+            queue.append(contentsOf: children(el))
+        }
+        return out
+    }
+
+    /// The New Message row in the conversation list: Messages' own placeholder for a compose that
+    /// isn't a chat yet.
+    func newMessageRow() -> AXUIElement? {
+        guard let w = try? mainWindow(), let list = find(w, { identifier($0) == "ConversationList" }) else { return nil }
+        return find(list, limit: 60) { el in
+            for label in [desc(el), title(el), attr(el, kAXValueAttribute) as String?] {
+                if let l = label, Self.bidiStripped(l) == newMessageTitle { return true }
+            }
+            return false
+        }
+    }
+
+    public func newMessageIsOpen() -> Bool { newMessageRow() != nil }
+
+    public func composeRecipients() -> [String] {
+        guard let w = try? mainWindow(),
+              let to = find(w, { identifier($0) == "To:" || (role($0) == kAXTextFieldRole && desc($0) == toLabel) }) else { return [] }
+        // The recipients are pop-up buttons beside the To field (or inside it).
+        let parent: AXUIElement? = attr(to, kAXParentAttribute)
+        var found = findAll(to, limit: 100) { role($0) == kAXPopUpButtonRole }
+        if found.isEmpty, let parent { found = findAll(parent, limit: 300) { role($0) == kAXPopUpButtonRole } }
+        return found.compactMap { desc($0) ?? title($0) }
+    }
+
+    public func discardNewMessage() throws {
+        guard let row = newMessageRow() else { return }
+        guard let a = ActionTitle.match(actionNames(row), ["trash"]) else {
+            throw BanterError("internal", "Messages UI: the New Message offers no trash action")
+        }
+        try perform(row, action: a)
+    }
 }
 
 /// Messages' own action titles, from ChatKit's string tables in the user's language, so actions
@@ -424,6 +481,12 @@ public enum MacStrings {
         if let v = chat("MARK_AS_READ") { s.markAsRead = v }
         if let v = chat("MARK_AS_UNREAD") { s.markAsUnread = v }
         if let v = chat("ACCESSIBILITY_ADD_EMOJI_TAPBACK") { s.addEmojiTapback = v }
+        if let v = chat("NEW_MESSAGE") { s.newMessage = v }
+        if let v = chat("TO") { s.to = v }
+        for (key, service) in [("MADRID", "iMessage"), ("MESSAGE_SERVICE_TYPE_IMESSAGE", "iMessage"), ("TEXT_MESSAGE_SMS", "SMS"),
+                               ("TEXT_MESSAGE", "SMS"), ("TEXT_MESSAGE_RCS", "RCS"), ("5G_MESSAGING", "RCS")] {
+            if let v = chat(key) { s.servicePlaceholders[v] = service }
+        }
         let direct = ["love": "acknowledgment.type.heart", "like": "acknowledgment.type.thumbs.up",
                       "dislike": "acknowledgment.type.thumbs.down", "laugh": "acknowledgment.type.ha",
                       "emphasize": "acknowledgment.type.exclamation", "question": "acknowledgment.type.question.mark"]

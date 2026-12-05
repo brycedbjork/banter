@@ -34,7 +34,7 @@ case "mcp":
 case "agent":
     #if os(macOS)
     let (strings, raw) = MacStrings.load()
-    let ui = AXMessagesUI(strings: raw)
+    let ui = AXMessagesUI(strings: raw, messages: strings)
     let service = AgentService(sender: AppleScriptSender(), rich: UIRichActions(ui: ui, strings: strings), session: MacSession.current,
                                requestGrants: MacSession.requestGrants)
     do {

@@ -17,6 +17,7 @@ class Cache;
 class PortalPicker;
 class RowsModel;
 class Store;
+struct OutboxItem;
 
 // The app's state and work, handed to QML as `backend`: one connection to
 // banterd, the local mirror, the attachment cache, the queue of writes the Mac
@@ -49,6 +50,10 @@ class Backend : public QObject {
     Q_PROPERTY(bool windowActive READ windowActive WRITE setWindowActive NOTIFY windowActiveChanged)
     Q_PROPERTY(QString notice READ notice NOTIFY noticeChanged)
     Q_PROPERTY(int tick READ tick NOTIFY tickChanged)
+    // ctrl n: a new message whose recipients are still being picked.
+    Q_PROPERTY(bool composing READ composing NOTIFY composeChanged)
+    Q_PROPERTY(QVariantList recipients READ recipients NOTIFY composeChanged)
+    Q_PROPERTY(QVariantList suggestions READ suggestions NOTIFY suggestionsChanged)
 
 public:
     explicit Backend(const Config &config, QObject *parent = nullptr);
@@ -91,6 +96,9 @@ public:
     void setWindowActive(bool active);
     QString notice() const { return m_notice; }
     int tick() const { return m_tick; }
+    bool composing() const { return m_composing; }
+    QVariantList recipients() const;
+    QVariantList suggestions() const { return m_suggestions; }
 
     // The clock banter reads, fixed by BANTER_NOW for the screenshot harness.
     static QDateTime now();
@@ -102,6 +110,23 @@ public:
     Q_INVOKABLE QString nextUnread() const;
     Q_INVOKABLE void togglePin(const QString &guid);
     Q_INVOKABLE void loadOlder();
+
+    // A new message: pick people (from chats banter knows and the Mac's
+    // Contacts, or a raw number or email), see the chat Messages would use
+    // for them, and send. The first send starts the chat if there is none.
+    Q_INVOKABLE void startCompose();
+    Q_INVOKABLE void cancelCompose();
+    Q_INVOKABLE void searchRecipients(const QString &query);
+    // Empty when added, or why not.
+    Q_INVOKABLE QString addRecipient(const QString &handle, const QString &name = {});
+    Q_INVOKABLE void removeRecipient(int index = -1);
+    Q_INVOKABLE QString sendCompose(const QString &text);
+    // A phone number or email as chat.db stores it, or empty: banterd's rules.
+    static QString normalizeHandle(const QString &raw);
+    // What two spellings of a handle share: an email, a number's last 10 digits.
+    static QString handleKey(const QString &handle);
+    // The chat banter knows with exactly these people, or empty.
+    QString knownChatWith(const QStringList &handles) const;
 
     // Writes. Each returns an empty string when it went out or was queued, or
     // the reason it can't happen, for the window to say.
@@ -168,6 +193,8 @@ signals:
     void windowActiveChanged();
     void noticeChanged();
     void tickChanged();
+    void composeChanged();
+    void suggestionsChanged();
     // The window asks to be shown on a chat (a notification was clicked).
     void showChat(const QString &chat);
     void quickReplyRequested(const QString &chat);
@@ -188,6 +215,11 @@ private:
     void rebuildThread();
     void rebuildCurrentInfo();
     void scheduleRebuild();
+    void setCurrentChat(const QString &guid);
+    void updateComposeTarget();
+    void buildSuggestions();
+    QString newChatKey() const;
+    QString describeCreateError(const OutboxItem &item, const RpcError &error) const;
 
     QString enqueue(const QString &method, const QString &chat, const QJsonObject &params, const QString &reason = {});
     void pump();
@@ -235,6 +267,15 @@ private:
     QString m_notice;
     int m_tick = 0;
     bool m_typingSent = false;
+
+    bool m_composing = false;
+    QString m_beforeCompose; // the chat open when ctrl n was pressed
+    QList<QVariantMap> m_recipients; // handle, name, contactId, photoHash
+    QVariantList m_suggestions;
+    QString m_recipientQuery;
+    QList<QVariantMap> m_contactMatches; // from banterd's contacts.search
+    int m_recipientGeneration = 0;
+    int m_findGeneration = 0;
 
     mutable QSet<QString> m_photoRequests;
     mutable QHash<QString, QString> m_photoAliases; // expected hash -> hash banterd sent

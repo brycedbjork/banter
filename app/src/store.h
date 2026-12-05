@@ -59,6 +59,7 @@ public:
 
     void addOutbox(const OutboxItem &item);
     void updateOutbox(const QString &clientId, const QString &state, const QString &error = {});
+    void setOutboxParams(const QString &clientId, const QJsonObject &params);
     void removeOutbox(const QString &clientId);
     QList<OutboxItem> outbox(const QString &chat = {}) const;
     OutboxItem outboxItem(const QString &clientId) const;

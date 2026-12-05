@@ -188,6 +188,18 @@ int main(int argc, char *argv[]) {
         QMetaObject::invokeMethod(search, "show", Q_ARG(QVariant, false));
         typeText(window, "sauna");
         QTest::qWait(800);
+    } else if (scenario == "compose") {
+        // ctrl n: two people picked, a third being looked up.
+        open(maya);
+        QTest::keyClick(window, Qt::Key_N, Qt::ControlModifier);
+        QTest::qWait(300);
+        typeText(window, "sam");
+        QTest::keyClick(window, Qt::Key_Return);
+        typeText(window, "noor");
+        QTest::qWait(800);
+        QTest::keyClick(window, Qt::Key_Return);
+        typeText(window, "pri");
+        QTest::qWait(600);
     } else if (scenario == "keys") {
         open(maya);
         window->findChild<QObject *>("help")->setProperty("visible", true);

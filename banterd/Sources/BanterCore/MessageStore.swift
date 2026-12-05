@@ -49,6 +49,7 @@ public final class MessageStore {
     let chatColumns: Set<String>
     private var dimensionCache: [String: (Int, Int)] = [:]
     private var pinnedCache: (Date, Set<String>)?
+    let fallbacks = FallbackIndex()
 
     public init(paths: BanterPaths, contacts: ContactBook) throws {
         self.paths = paths
@@ -240,39 +241,51 @@ public final class MessageStore {
         return out
     }
 
+    /// One part of a message, before it becomes JSON: its index, and its text or attachment.
+    struct PartSlot {
+        var index: Int
+        var text: String?
+        var mentions: [JSON] = []
+        var links: [JSON] = []
+        var attachment: AttachmentRow?
+    }
+
     /// The parts of a message row: from attributedBody when present, else text plus attachments.
-    func parts(row: Row, attachments: [AttachmentRow], retracted: Set<Int>) -> [JSON] {
-        var out: [(Int, JSON)] = []
+    func partSlots(row: Row, attachments: [AttachmentRow], retracted: Set<Int>) -> [PartSlot] {
+        var out: [PartSlot] = []
         var used = Set<String>()
-        let voice = row.bool("is_audio_message")
         let byGUID = Dictionary(attachments.map { ($0.guid, $0) }, uniquingKeysWith: { a, _ in a })
-        func textPart(_ i: Int, _ text: String, mentions: [JSON] = [], links: [JSON] = []) -> JSON {
-            .object([("index", .int(Int64(i))), ("kind", .string("text")), ("text", .string(text)),
-                     ("mentions", .array(mentions)), ("links", .array(links))])
-        }
-        func attPart(_ i: Int, _ a: AttachmentRow) -> JSON {
-            .object([("index", .int(Int64(i))), ("kind", .string("attachment")), ("attachment", attachmentJSON(a, voice: voice))])
-        }
         if let body = row.data("attributedBody").flatMap(AttributedBody.decode) {
             for p in body.parts where !retracted.contains(p.index) {
                 if let g = p.attachmentGUID {
-                    if let a = byGUID[g] { out.append((p.index, attPart(p.index, a))); used.insert(g) }
+                    if let a = byGUID[g] { out.append(PartSlot(index: p.index, attachment: a)); used.insert(g) }
                 } else if !p.text.isEmpty {
-                    out.append((p.index, textPart(p.index, p.text,
+                    out.append(PartSlot(index: p.index, text: p.text,
                         mentions: p.mentions.map { .object([("handle", .string($0.handle)), ("offset", .int(Int64($0.offset))), ("length", .int(Int64($0.length)))]) },
-                        links: p.links.map { .object([("url", .string($0.url)), ("offset", .int(Int64($0.offset))), ("length", .int(Int64($0.length)))]) })))
+                        links: p.links.map { .object([("url", .string($0.url)), ("offset", .int(Int64($0.offset))), ("length", .int(Int64($0.length)))]) }))
                 }
             }
         } else if let t = row.string("text") {
             let cleaned = t.replacingOccurrences(of: "\u{FFFC}", with: "")
-            if !cleaned.isEmpty && !retracted.contains(0) { out.append((0, textPart(0, cleaned))) }
+            if !cleaned.isEmpty && !retracted.contains(0) { out.append(PartSlot(index: 0, text: cleaned)) }
         }
-        var next = (out.map { $0.0 }.max() ?? -1) + 1
+        var next = (out.map { $0.index }.max() ?? -1) + 1
         for a in attachments where !used.contains(a.guid) {
-            if !retracted.contains(next) { out.append((next, attPart(next, a))) }
+            if !retracted.contains(next) { out.append(PartSlot(index: next, attachment: a)) }
             next += 1
         }
-        return out.sorted { $0.0 < $1.0 }.map { $0.1 }
+        return out.sorted { $0.index < $1.index }
+    }
+
+    func parts(row: Row, attachments: [AttachmentRow], retracted: Set<Int>) -> [JSON] {
+        let voice = row.bool("is_audio_message")
+        return partSlots(row: row, attachments: attachments, retracted: retracted).map { p in
+            if let a = p.attachment {
+                return .object([("index", .int(Int64(p.index))), ("kind", .string("attachment")), ("attachment", attachmentJSON(a, voice: voice))])
+            }
+            return .object([("index", .int(Int64(p.index))), ("kind", .string("text")), ("text", .string(p.text ?? "")),
+                            ("mentions", .array(p.mentions)), ("links", .array(p.links))])
+        }
     }
 
     func build(_ rows: [Row]) throws -> [JSON] {
@@ -282,7 +295,20 @@ public final class MessageStore {
         let atts = try attachments(forMessages: ids)
         var partCounts: [String: Int] = [:]
         for r in rows { if let g = r.string("guid") { partCounts[g] = max(1, (atts[r.int("rowid") ?? 0]?.count ?? 0) + 1) } }
-        let reactions = Reactions.fold(try reactionRows(targets: guids, partCounts: partCounts))
+        var reactionInput = try reactionRows(targets: guids, partCounts: partCounts)
+        // Text-fallback tapbacks (FallbackIndex), per chat, from rows dated after the oldest target.
+        var byChat: [String: (Set<String>, Int64)] = [:]
+        for r in rows {
+            guard let c = r.string("chat_guid"), let g = r.string("guid") else { continue }
+            var e = byChat[c] ?? ([], Int64.max)
+            e.0.insert(g); e.1 = min(e.1, r.int("date") ?? 0)
+            byChat[c] = e
+        }
+        for (c, (targets, since)) in byChat {
+            guard let cid = try chatRowID(guid: c) else { continue }
+            reactionInput += try fallbackReactionRows(chat: cid, targets: targets, since: since)
+        }
+        let reactions = Reactions.fold(reactionInput)
         let threads = try threadCounts(guids)
         return rows.map { buildOne($0, attachments: atts[$0.int("rowid") ?? 0] ?? [], reactions: reactions, threads: threads) }
     }
@@ -479,10 +505,11 @@ public final class MessageStore {
         } else if !isGroup, let h = handles.first, let ct = contacts.contact(forHandle: h), let hash = ct.photoHash {
             photo = .object([("kind", .string("contact")), ("hash", .string(hash))])
         }
-        let last = try db.query("""
-            SELECT m.ROWID AS rowid FROM chat_message_join j JOIN message m ON m.ROWID = j.message_id
-            WHERE j.chat_id = ? AND \(visibleFilter) ORDER BY j.message_date DESC, m.ROWID DESC LIMIT 1
-            """, [.int(c.rowid)]).first?.int("rowid")
+        let recent = try db.query("""
+            SELECT m.ROWID AS rowid, m.text FROM chat_message_join j JOIN message m ON m.ROWID = j.message_id
+            WHERE j.chat_id = ? AND \(visibleFilter) ORDER BY j.message_date DESC, m.ROWID DESC LIMIT 12
+            """, [.int(c.rowid)])
+        let last = try withoutFolded(recent.compactMap { r in r.int("rowid").map { ($0, c.rowid, r.string("text")) } }).first
         let lastMessage = try last.flatMap { try messages(rowids: [$0]).first } ?? .null
         let unread = try db.scalarInt("""
             SELECT count(*) FROM chat_message_join j JOIN message m ON m.ROWID = j.message_id
@@ -538,14 +565,26 @@ public final class MessageStore {
     public func messagesPage(chat: String, beforeRowID: Int64?, limit: Int) throws -> ([JSON], Bool) {
         guard let c = try chatRow(guid: chat) else { throw BanterError.notFound("no chat \(chat)") }
         let lim = max(1, min(limit, 500))
-        var params: [SQLValue] = [.int(c.rowid)]
-        var cond = ""
-        if let b = beforeRowID { cond = "AND m.ROWID < ?"; params.append(.int(b)) }
-        params.append(.int(Int64(lim + 1)))
-        let ids = try db.query("""
-            SELECT m.ROWID AS rowid FROM chat_message_join j JOIN message m ON m.ROWID = j.message_id
-            WHERE j.chat_id = ? \(cond) AND \(visibleFilter) ORDER BY m.ROWID DESC LIMIT ?
-            """, params).compactMap { $0.int("rowid") }
+        // Text-fallback tapbacks that fold onto a message aren't messages: skip them, and read on
+        // until the page is full.
+        var ids: [Int64] = []
+        var before = beforeRowID
+        var exhausted = false
+        while ids.count <= lim && !exhausted {
+            var params: [SQLValue] = [.int(c.rowid)]
+            var cond = ""
+            if let b = before { cond = "AND m.ROWID < ?"; params.append(.int(b)) }
+            let want = lim + 1 - ids.count
+            params.append(.int(Int64(want)))
+            let rows = try db.query("""
+                SELECT m.ROWID AS rowid, m.text FROM chat_message_join j JOIN message m ON m.ROWID = j.message_id
+                WHERE j.chat_id = ? \(cond) AND \(visibleFilter) ORDER BY m.ROWID DESC LIMIT ?
+                """, params)
+            exhausted = rows.count < want
+            before = rows.last?.int("rowid")
+            ids += try withoutFolded(rows.compactMap { r in r.int("rowid").map { ($0, c.rowid, r.string("text")) } })
+            if before == nil { break }
+        }
         let more = ids.count > lim
         let page = Array(ids.prefix(lim).reversed())
         return (try messages(rowids: page), more)
@@ -565,7 +604,8 @@ public final class MessageStore {
         }
         var hits: [Int64] = []
         try db.each("""
-            SELECT m.ROWID AS rowid, m.text, \(mcol("attributedBody")) AS attributedBody FROM message m \(join)
+            SELECT m.ROWID AS rowid, m.text, \(mcol("attributedBody")) AS attributedBody,
+                   (SELECT chat_id FROM chat_message_join WHERE message_id = m.ROWID LIMIT 1) AS cid FROM message m \(join)
             WHERE (m.text IS NOT NULL OR \(mcol("attributedBody")) IS NOT NULL) AND \(visibleFilter)
             ORDER BY m.ROWID DESC
             """, params) { r in
@@ -574,7 +614,10 @@ public final class MessageStore {
                 text = AttributedBody.decode(b)?.plainText
             }
             if let t = text, fold(t).contains(q), let id = r.int("rowid") {
-                hits.append(id)
+                // A text-fallback tapback that folds is a reaction, not a hit.
+                if FallbackReactions.parse(t) == nil || (try? withoutFolded([(id, r.int("cid"), t)]).isEmpty) != true {
+                    hits.append(id)
+                }
             }
             return hits.count < lim
         }

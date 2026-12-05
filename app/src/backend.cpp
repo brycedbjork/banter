@@ -678,9 +678,11 @@ QList<QVariantMap> Backend::threadRows() const {
             const QJsonObject a = part.value("attachment").toObject();
             const QString attachmentGuid = a.value("guid").toString();
             const QString mime = a.value("mime").toString();
-            const bool image = mime.startsWith("image/") && a.value("available").toBool(true);
+            const bool available = a.value("available").toBool(true);
+            const bool image = mime.startsWith("image/") && available;
+            const bool video = mime.startsWith("video/") && available && !a.value("is_voice").toBool();
             QString thumb;
-            if (image) {
+            if (image || video) {
                 const QString path = m_cache->attachment(attachmentGuid, "thumb");
                 if (!path.isEmpty())
                     thumb = QUrl::fromLocalFile(path).toString();
@@ -695,11 +697,17 @@ QList<QVariantMap> Backend::threadRows() const {
                                        {"name", a.value("name").toString()},
                                        {"label", label},
                                        {"size", formatSize(qint64(a.value("size").toDouble()))},
+                                       // Photos and videos show alone, as in Messages; other files
+                                       // keep their size under the name.
+                                       {"caption", !available ? tr("Not downloaded on the Mac yet")
+                                                   : (image || video) ? QString()
+                                                                      : formatSize(qint64(a.value("size").toDouble()))},
                                        {"mime", mime},
-                                       {"image", image},
+                                       {"image", image || video},
+                                       {"video", video},
                                        {"thumb", thumb},
                                        {"aspect", width > 0 && height > 0 ? height / width : 0.66},
-                                       {"available", a.value("available").toBool(true)}};
+                                       {"available", available}};
             if (actionPart < 0)
                 actionPart = index;
         }

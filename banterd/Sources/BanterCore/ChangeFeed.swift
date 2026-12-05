@@ -77,7 +77,7 @@ public final class ChangeFeed {
                IFNULL(m.is_read, 0) AS ir, IFNULL(m.is_delivered, 0) AS idl,
                (SELECT c.guid FROM chat_message_join j JOIN chat c ON c.ROWID = j.chat_id WHERE j.message_id = m.ROWID LIMIT 1) AS chat_guid,
                IFNULL(m.associated_message_type, 0) AS amt, m.associated_message_guid AS amg,
-               IFNULL(\(store.mcol("item_type")), 0) AS it
+               IFNULL(\(store.mcol("item_type")), 0) AS it, m.text AS txt
         FROM message m WHERE \(cond)
         """
     }
@@ -153,6 +153,12 @@ public final class ChangeFeed {
             }
             guard let chat = r.string("chat_guid") else { continue }
             guard [0, 1, 2, 3].contains(r.int("it") ?? 0) else { continue }
+            // A text-fallback tapback that folds onto a message changes that message instead.
+            if amt == 0, let t = r.string("txt"), FallbackReactions.parse(t) != nil, let target = try store.fallbackTarget(rowid: id) {
+                events.append((.changed(chat: target.chat, guid: target.guid, rowid: target.rowid, what: "reactions"), progress))
+                changedChats.append(target.chat)
+                continue
+            }
             events.append((.added(chat: chat, rowid: id), progress))
             changedChats.append(chat)
             touched.insert(guid)

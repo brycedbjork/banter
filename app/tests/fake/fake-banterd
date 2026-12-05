@@ -495,6 +495,10 @@ def seed(now):
         return {"index": 0, "kind": "attachment", "attachment": a}
 
     today = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    # Seeded times are hours of "today" (up to 19:40); before mid-afternoon UTC some would be in
+    # the future, so seed yesterday instead.
+    if now < today + dt.timedelta(hours=15):
+        today -= dt.timedelta(days=1)
     at = lambda h, m, days=0: today - dt.timedelta(days=days) + dt.timedelta(hours=h, minutes=m)
 
     chat("iMessage;-;saul", "Saul Navarro", ["saul"])
@@ -548,6 +552,11 @@ def seed(now):
     msg("iMessage;+;climb", at(19, 36, 1), True, "parking's here https://parks.example.org/north-lot",
         link_preview={"url": "https://parks.example.org/north-lot", "title": "North Lot · Example State Park",
                       "site": "parks.example.org", "summary": None, "image": None, "icon": None})
+    # A video (shown alone, like a photo) and a PDF (name and size kept).
+    msg("iMessage;+;climb", at(19, 38, 1), False, None, "lena",
+        parts=[attachment("att-ridge-clip", "C4D0F00D-5EED-4A11-B0B0-0000000000AA.mov", "video/quicktime", 18233190, 1920, 1080, TRAIL_SVG)])
+    msg("iMessage;+;climb", at(19, 39, 1), False, None, "lena",
+        parts=[attachment("att-permit", "ridge-permit.pdf", "application/pdf", 248113, None, None)])
     return s
 
 

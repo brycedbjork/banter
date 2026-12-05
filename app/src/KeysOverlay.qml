@@ -25,7 +25,7 @@ Rectangle {
                                              [qsTr("On to the message"), qsTr("tab")], [qsTr("Cancel"), qsTr("esc")]] },
         { title: qsTr("COMPOSE"), keys: [[qsTr("Send"), "↵"], [qsTr("New line"), "⇧ ↵"], [qsTr("Edit last"), "↑"],
                                          [qsTr("Attach file"), qsTr("ctrl o")], [qsTr("Paste image"), qsTr("ctrl v")]] },
-        { title: qsTr("ON A MESSAGE"), keys: [[qsTr("Pick a message"), qsTr("alt ↑↓")], [qsTr("Tapback"), "1–6"],
+        { title: qsTr("ON A MESSAGE"), keys: [[qsTr("Pick a message"), qsTr("alt ↑↓ · right-click")], [qsTr("Tapback"), "1–6"],
                                               [qsTr("Reply in thread"), "r"], [qsTr("Edit / unsend"), "e / u"],
                                               [qsTr("Copy text"), "y"], [qsTr("Open attachment"), qsTr("space")],
                                               [qsTr("Cancel unsent"), "x"]] },

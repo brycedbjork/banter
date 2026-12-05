@@ -208,6 +208,31 @@ bool Store::upsertMessage(const QJsonObject &incoming) {
     return isNew;
 }
 
+int Store::dropMissing(const QString &chat, qint64 low, qint64 high, const QSet<QString> &keep) {
+    if (low <= 0 || high < low)
+        return 0;
+    QSqlDatabase db = QSqlDatabase::database(m_name);
+    QSqlQuery query(db);
+    query.prepare("SELECT guid FROM messages WHERE chat = ? AND rowid_mac BETWEEN ? AND ?");
+    query.addBindValue(chat);
+    query.addBindValue(low);
+    query.addBindValue(high);
+    QStringList gone;
+    if (query.exec())
+        while (query.next())
+            if (!keep.contains(query.value(0).toString()))
+                gone << query.value(0).toString();
+    for (const QString &guid : gone) {
+        QSqlQuery del(db);
+        del.prepare("DELETE FROM messages WHERE guid = ?");
+        del.addBindValue(guid);
+        del.exec();
+    }
+    if (!gone.isEmpty())
+        emit messagesChanged(chat);
+    return int(gone.size());
+}
+
 QJsonObject Store::message(const QString &guid) const {
     QSqlQuery query(QSqlDatabase::database(m_name));
     query.prepare("SELECT json FROM messages WHERE guid = ?");

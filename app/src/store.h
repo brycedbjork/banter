@@ -2,6 +2,7 @@
 
 #include <QDateTime>
 #include <QJsonObject>
+#include <QSet>
 #include <QList>
 #include <QObject>
 #include <QSqlDatabase>
@@ -48,6 +49,8 @@ public:
 
     // Returns true when the message is new to the mirror.
     bool upsertMessage(const QJsonObject &message);
+    // Drops the chat's mirrored Mac rows with rowid in [low, high] that aren't in keep.
+    int dropMissing(const QString &chat, qint64 low, qint64 high, const QSet<QString> &keep);
     QJsonObject message(const QString &guid) const;
     // The newest `limit` messages before `beforeRowid` (all when < 0), oldest first.
     QList<QJsonObject> messages(const QString &chat, int limit, qint64 beforeRowid = -1) const;

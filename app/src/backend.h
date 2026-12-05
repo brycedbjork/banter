@@ -94,6 +94,7 @@ public:
 
     // The clock banter reads, fixed by BANTER_NOW for the screenshot harness.
     static QDateTime now();
+    void markSynced();
 
     Q_INVOKABLE void openChat(const QString &guid);
     Q_INVOKABLE void closeChat();

@@ -182,8 +182,22 @@ QString Backend::lastError() const {
 }
 
 QString Backend::lastSynced() const {
-    const QDateTime time = parseTime(m_store->meta("synced"));
-    return time.isValid() ? shortTime(time) : QString();
+    // While live, banter is in sync right now; "· live" says so.
+    if (m_live)
+        return QString();
+    const QDateTime time = parseTime(m_store->meta("synced")).toLocalTime();
+    if (!time.isValid())
+        return QString();
+    const QDate today = now().toLocalTime().date();
+    if (time.date() == today)
+        return shortTime(time);
+    if (time.date() == today.addDays(-1))
+        return tr("yesterday %1").arg(shortTime(time));
+    return tr("%1, %2").arg(QLocale().toString(time.date(), "MMM d"), shortTime(time));
+}
+
+void Backend::markSynced() {
+    m_store->setMeta("synced", now().toString(Qt::ISODate));
 }
 
 bool Backend::locked() const {
@@ -201,8 +215,10 @@ void Backend::setLive(bool live) {
     if (live == m_live)
         return;
     m_live = live;
-    if (!live)
+    if (!live) {
         m_inFlight.clear();
+        markSynced(); // the last moment banter was in step with the Mac
+    }
     emit connectionChanged();
     emit capabilitiesChanged();
     emit setupChanged();
@@ -274,7 +290,7 @@ void Backend::refreshChats(bool) {
                                   m_store->upsertChat(chat.toObject());
                               m_chatsKnown = int(chats.size());
                               m_chatsMore = object.value("more").toBool();
-                              m_store->setMeta("synced", now().toString(Qt::ISODate));
+                              markSynced();
                               setLive(true);
                               if (!m_currentChat.isEmpty())
                                   loadPage(m_currentChat, -1);
@@ -322,8 +338,10 @@ void Backend::loadPage(const QString &chat, qint64 beforeRowid) {
 
 void Backend::applyCursor(const QJsonObject &params) {
     const QString cursor = params.value("cursor").toString();
-    if (!cursor.isEmpty())
+    if (!cursor.isEmpty()) {
         m_store->setMeta("cursor", cursor);
+        markSynced();
+    }
 }
 
 void Backend::onNotification(const QString &method, const QJsonObject &params) {

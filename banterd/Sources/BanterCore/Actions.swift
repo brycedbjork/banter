@@ -42,13 +42,15 @@ public struct ChatTarget: Equatable {
 public enum Capability {
     public static let messagesMethods = ["send.text", "send.file", "chat.create", "react", "reply", "edit", "unsend", "chat.markRead", "typing.set",
                                          "attachment.download"]
-    /// The same writes on a WhatsApp chat: `whatsapp.` and the method. Only send.text is built.
+    /// The same writes on a WhatsApp chat: `whatsapp.` and the method.
     public static let whatsAppMethods = ["send.text", "send.file", "react", "reply", "edit", "unsend", "chat.markRead", "typing.set",
                                          "attachment.download"].map { "whatsapp." + $0 }
     public static let writeMethods = messagesMethods + whatsAppMethods
     /// chat.create drives Messages' New Message window, and attachment.download clicks a bubble in
     /// its transcript, so they need what the rich actions need.
     public static let richMethods = ["chat.create", "react", "reply", "edit", "unsend", "chat.markRead", "typing.set", "attachment.download"]
+    /// The WhatsApp writes banterd can do.
+    public static let whatsAppBuiltMethods: Set<String> = ["whatsapp.send.text", "whatsapp.react", "whatsapp.reply", "whatsapp.chat.markRead"]
     public static let states: Set<String> = ["ok", "locked", "no_grant", "messages_down", "whatsapp_down", "agent_down", "unknown", "not_built"]
 
     public static func all(_ state: String) -> [String: String] {
@@ -127,7 +129,7 @@ extension Capability {
         else if !s.onConsole || s.screenLocked { wa = "locked" }
         else if !s.whatsAppRunning { wa = "whatsapp_down" }
         else { wa = "ok" }
-        for m in whatsAppMethods { caps[m] = m == "whatsapp.send.text" ? wa : "not_built" }
+        for m in whatsAppMethods { caps[m] = whatsAppBuiltMethods.contains(m) ? wa : "not_built" }
         return caps
     }
 }
@@ -160,20 +162,67 @@ public struct WhatsAppTarget: Equatable {
     }
 }
 
-/// WhatsApp for Mac, through its window: open a chat, type, Return.
+/// What agent needs to find a message's bubble in WhatsApp's open chat: its side, the text the
+/// bubble shows (a caption for a photo), its kind, and which of the bubbles with that text and
+/// side it is, counted from the newest (0).
+public struct WhatsAppHint: Equatable {
+    public var fromMe: Bool
+    public var text: String?
+    public var kind: String
+    public var fromEnd: Int
+
+    public init(fromMe: Bool, text: String?, kind: String, fromEnd: Int = 0) {
+        self.fromMe = fromMe; self.text = text; self.kind = kind; self.fromEnd = fromEnd
+    }
+
+    public var json: JSON {
+        .object([("from_me", .bool(fromMe)), ("text", .str(text)), ("kind", .string(kind)), ("from_end", .int(Int64(fromEnd)))])
+    }
+
+    public init?(json: JSON?) {
+        guard let j = json, let k = j["kind"]?.string else { return nil }
+        fromMe = j["from_me"]?.bool ?? false
+        text = j["text"]?.string
+        kind = k
+        fromEnd = Int(j["from_end"]?.int ?? 0)
+    }
+}
+
+/// WhatsApp's reactions are emoji. banter's six tapback keys map to the nearest of WhatsApp's:
+/// love ❤️, like 👍, dislike 👎 (not among WhatsApp's quick six: from its emoji picker), laugh 😂,
+/// emphasize (‼) 😮, question (?) 🙏.
+public enum WhatsAppReactions {
+    public static let forKind: [String: String] = ["love": "❤️", "like": "👍", "dislike": "👎", "laugh": "😂", "emphasize": "😮", "question": "🙏"]
+    /// WhatsApp's quick reactions, in its tray's order.
+    public static let quick = ["👍", "❤️", "😂", "😮", "😢", "🙏"]
+
+    /// Emoji compared without variation selectors (❤ and ❤️ are the same reaction).
+    public static func same(_ a: String, _ b: String) -> Bool { bare(a) == bare(b) }
+    public static func bare(_ s: String) -> String { String(s.unicodeScalars.filter { $0.value != 0xFE0F && $0.value != 0xFE0E }.map(Character.init)) }
+}
+
+/// WhatsApp for Mac, through its window: open a chat, act on a bubble, type, Return.
 public protocol WhatsAppDriver: AnyObject {
     var isBuilt: Bool { get }
     /// Sends text to the target's chat. With dryRun it opens the chat and checks it and its
     /// empty composer, then stops before typing anything.
     func sendText(_ target: WhatsAppTarget, text: String, dryRun: Bool) throws
+    /// Adds the emoji as your reaction to the message (replacing the one you had), or takes yours back.
+    func react(_ target: WhatsAppTarget, hint: WhatsAppHint, emoji: String, remove: Bool) throws
+    /// Sends text quoting the message.
+    func reply(_ target: WhatsAppTarget, hint: WhatsAppHint, text: String) throws
+    /// Opens the chat, which WhatsApp marks read, and clears a by-hand unread mark.
+    func markRead(_ target: WhatsAppTarget) throws
 }
 
 public final class NotBuiltWhatsApp: WhatsAppDriver {
     public init() {}
     public var isBuilt: Bool { false }
-    public func sendText(_ target: WhatsAppTarget, text: String, dryRun: Bool) throws {
-        throw BanterError("unavailable", "WhatsApp isn't built into this banterd", reason: "not_built")
-    }
+    func no() -> BanterError { BanterError("unavailable", "WhatsApp isn't built into this banterd", reason: "not_built") }
+    public func sendText(_ target: WhatsAppTarget, text: String, dryRun: Bool) throws { throw no() }
+    public func react(_ target: WhatsAppTarget, hint: WhatsAppHint, emoji: String, remove: Bool) throws { throw no() }
+    public func reply(_ target: WhatsAppTarget, hint: WhatsAppHint, text: String) throws { throw no() }
+    public func markRead(_ target: WhatsAppTarget) throws { throw no() }
 }
 
 /// Plain sends. On the Mac: Messages' AppleScript `send`.

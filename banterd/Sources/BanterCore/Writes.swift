@@ -151,6 +151,88 @@ public final class Writes {
         }
     }
 
+    func whatsApp() throws -> WhatsAppStore {
+        guard let wa = try openWhatsApp() else { throw BanterError.notFound("this Mac has no WhatsApp store") }
+        return wa
+    }
+
+    func waWait<T>(_ method: String, _ check: () throws -> T?) throws -> T {
+        let deadline = now().addingTimeInterval((Self.deadlines[method] ?? 15) * deadlineScale)
+        repeat {
+            if let v = try check() { return v }
+            Thread.sleep(forTimeInterval: 0.15)
+        } while now() < deadline
+        throw BanterError("unconfirmed", "\(method) was performed but WhatsApp's store didn't show it before the deadline")
+    }
+
+    /// A reaction on WhatsApp: an emoji (banter's tapback kinds map to WhatsApp's nearest, see
+    /// WhatsAppReactions). Confirmed when your reaction on the message in WhatsApp's store is that
+    /// emoji, or gone for remove.
+    public func reactWhatsApp(chat: String, guid: String, kind: String, emoji: String?, remove: Bool, clientID: String) throws -> JSON {
+        let want: String
+        if kind == "emoji" {
+            guard let e = emoji, !e.isEmpty else { throw BanterError.bad("emoji reactions need emoji") }
+            want = e
+        } else {
+            guard let e = WhatsAppReactions.forKind[kind] else { throw BanterError.bad("kind must be one of love, like, dislike, laugh, emphasize, question, emoji") }
+            want = e
+        }
+        return try once(clientID, method: "react") {
+            try requireCapability("whatsapp.react")
+            let wa = try whatsApp()
+            let ref = try wa.messageRef(guid: guid)
+            guard ref.chat == chat else { throw BanterError.notFound("message \(guid) isn't in \(chat)") }
+            let target = try wa.sendTarget(chat: chat)
+            let mine = try wa.myReaction(guid: guid)
+            if remove {
+                // Only your own reaction can be taken back, and only the one that's there.
+                guard let mine, WhatsAppReactions.same(mine, want) else { return confirmed(try wa.message(guid: guid) ?? .null) }
+            } else if let mine, WhatsAppReactions.same(mine, want) {
+                return confirmed(try wa.message(guid: guid) ?? .null)
+            }
+            var params = target.json.object ?? []
+            params += [("hint", ref.hint.json), ("emoji", .string(want)), ("remove", .bool(remove))]
+            _ = try agent.call("whatsapp.react", .object(params), timeout: 45)
+            return try waWait("react") {
+                let now = try wa.myReaction(guid: guid)
+                let done = remove ? now == nil : now.map { WhatsAppReactions.same($0, want) } == true
+                return done ? confirmed(try wa.message(guid: guid) ?? .null) : nil
+            }
+        }
+    }
+
+    /// A reply on WhatsApp: text quoting the message, confirmed by a from-me row that quotes it.
+    public func replyWhatsApp(chat: String, guid: String, text: String, clientID: String) throws -> JSON {
+        guard !text.isEmpty else { throw BanterError.bad("text is empty") }
+        return try once(clientID, method: "reply") {
+            try requireCapability("whatsapp.reply")
+            let wa = try whatsApp()
+            let ref = try wa.messageRef(guid: guid)
+            guard ref.chat == chat else { throw BanterError.notFound("message \(guid) isn't in \(chat)") }
+            let target = try wa.sendTarget(chat: chat)
+            let since = try wa.maxPK()
+            var params = target.json.object ?? []
+            params += [("hint", ref.hint.json), ("text", .string(text))]
+            _ = try agent.call("whatsapp.reply", .object(params), timeout: 45)
+            return try waWait("reply") { try wa.replyRow(chat: chat, quoted: guid, text: text, since: since).map(confirmed) }
+        }
+    }
+
+    /// Marks a WhatsApp chat read: agent opens it in WhatsApp (which marks it read, as opening
+    /// it there yourself does) and clears a by-hand unread mark. Confirmed by its unread count 0.
+    public func markReadWhatsApp(chat: String, clientID: String) throws -> JSON {
+        try once(clientID, method: "chat.markRead") {
+            let wa = try whatsApp()
+            func done() throws -> JSON { .object([("state", .string("confirmed")), ("chat", try wa.chat(id: chat) ?? .null)]) }
+            guard let unread = try wa.unread(chat: chat) else { throw BanterError.notFound("no chat \(chat)") }
+            if unread == 0 { return try done() }
+            try requireCapability("whatsapp.chat.markRead")
+            let target = try wa.sendTarget(chat: chat)
+            _ = try agent.call("whatsapp.chat.markRead", target.json, timeout: 45)
+            return try waWait("chat.markRead") { try wa.unread(chat: chat) == 0 ? try done() : nil }
+        }
+    }
+
     // MARK: new conversations
 
     /// Starts a conversation with these people, or continues the one they already have, as

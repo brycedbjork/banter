@@ -272,6 +272,23 @@ public final class AgentService {
             let t = try str("text"), dry = p["dry_run"]?.bool ?? false
             try sendQueue.sync { try whatsApp.sendText(target, text: t, dryRun: dry) }
             return ok(dry ? [("dry_run", .bool(true))] : [])
+        case "whatsapp.react", "whatsapp.reply", "whatsapp.chat.markRead":
+            try require(op)
+            guard let target = WhatsAppTarget(json: p) else { throw BanterError.bad("missing phone or group") }
+            let wh = WhatsAppHint(json: p["hint"])
+            try sendQueue.sync {
+                switch op {
+                case "whatsapp.react":
+                    guard let wh else { throw BanterError.bad("missing hint") }
+                    try whatsApp.react(target, hint: wh, emoji: try str("emoji"), remove: p["remove"]?.bool ?? false)
+                case "whatsapp.reply":
+                    guard let wh else { throw BanterError.bad("missing hint") }
+                    try whatsApp.reply(target, hint: wh, text: try str("text"))
+                default:
+                    try whatsApp.markRead(target)
+                }
+            }
+            return ok()
         case "typing.status":
             guard capabilities()["typing.set"] == "ok", let s = rich.typingStatus() else {
                 return .object([("known", .bool(false))])

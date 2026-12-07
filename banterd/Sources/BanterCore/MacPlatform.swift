@@ -451,6 +451,39 @@ public final class AXMessagesUI: MessagesUI {
         return found.compactMap { desc($0) ?? title($0) }
     }
 
+    public func label(_ el: AXUIElement) -> String { desc(el) ?? "" }
+
+    public func transcriptBubbles(naming name: String) -> [AXUIElement] {
+        guard !name.isEmpty, let t = transcript(reply: false) else { return [] }
+        return children(t).compactMap { cell in
+            guard let bubble = children(cell).first, label(bubble).contains(name) else { return nil }
+            return bubble
+        }
+    }
+
+    /// Messages' alerts are windows (or sheets on its window) with the title as static text.
+    public func alertButton(showing titles: [String]) -> AXUIElement? {
+        guard let a = try? app() else { return nil }
+        let windows: [AXUIElement] = attr(a, kAXWindowsAttribute) ?? []
+        let main: AXUIElement? = attr(a, kAXMainWindowAttribute)
+        var candidates: [AXUIElement] = []
+        for w in windows {
+            if let main, CFEqual(w, main) {
+                candidates += children(w).filter { role($0) == kAXSheetRole }
+            } else {
+                candidates.append(w)
+            }
+        }
+        for c in candidates {
+            let texts = findAll(c, limit: 60) { role($0) == kAXStaticTextRole }
+                .compactMap { (attr($0, kAXValueAttribute) as String?) ?? desc($0) }
+            guard texts.contains(where: { t in titles.contains { Self.bidiStripped(t) == $0 } }) else { continue }
+            if let b: AXUIElement = attr(c, kAXDefaultButtonAttribute) { return b }
+            return findAll(c, limit: 60) { role($0) == kAXButtonRole }.first
+        }
+        return nil
+    }
+
     public func discardNewMessage() throws {
         guard let row = newMessageRow() else { return }
         guard let a = ActionTitle.match(actionNames(row), ["trash"]) else {
@@ -483,6 +516,9 @@ public enum MacStrings {
         if let v = chat("ACCESSIBILITY_ADD_EMOJI_TAPBACK") { s.addEmojiTapback = v }
         if let v = chat("NEW_MESSAGE") { s.newMessage = v }
         if let v = chat("TO") { s.to = v }
+        let failed = ["TAP_TO_DOWNLOAD_ITEM_FAILED_ALERT_TITLE", "TAP_TO_DOWNLOAD_IMAGE_FAILED_ALERT_TITLE", "TAP_TO_DOWNLOAD_VIDEO_FAILED_ALERT_TITLE"]
+            .compactMap { chat($0) }
+        if !failed.isEmpty { s.downloadFailed = failed }
         for (key, service) in [("MADRID", "iMessage"), ("MESSAGE_SERVICE_TYPE_IMESSAGE", "iMessage"), ("TEXT_MESSAGE_SMS", "SMS"),
                                ("TEXT_MESSAGE", "SMS"), ("TEXT_MESSAGE_RCS", "RCS"), ("5G_MESSAGING", "RCS")] {
             if let v = chat(key) { s.servicePlaceholders[v] = service }

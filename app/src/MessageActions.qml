@@ -38,12 +38,15 @@ Item {
     readonly property bool wantCopy: !!actions.text
     readonly property bool wantEdit: actions.showEdit === true && actions.canEdit === true
     readonly property bool wantUnsend: actions.showUnsend === true && actions.canUnsend === true
-    readonly property bool wantOpen: !!(message && message.attachments && message.attachments.length > 0)
+    readonly property var attachments: message && message.attachments ? message.attachments : []
+    readonly property bool wantOpen: attachments.some(a => a.available !== false)
+    // A photo or file the Mac doesn't have yet: download it there instead.
+    readonly property bool wantDownload: attachments.some(a => !!a.downloadable)
 
     readonly property real tapsWidth: reactAvailable ? 6 * 26 : 0
     readonly property real actionsWidth: (wantReply ? replyAction.fullWidth : 0) + (wantCopy ? copyAction.fullWidth : 0)
                                          + (wantEdit ? editAction.fullWidth : 0) + (wantUnsend ? unsendAction.fullWidth : 0)
-                                         + (wantOpen ? openAction.fullWidth : 0)
+                                         + (wantOpen ? openAction.fullWidth : 0) + (wantDownload ? downloadAction.fullWidth : 0)
     readonly property real fullWidth: tapsWidth + (reactAvailable && actionsWidth > 0 ? 1 : 0) + actionsWidth + 8
 
     readonly property real gap: 10
@@ -127,6 +130,7 @@ Item {
             StripAction { id: editAction; wanted: menu.wantEdit; label: qsTr("edit"); action: "edit" }
             StripAction { id: unsendAction; wanted: menu.wantUnsend; label: qsTr("unsend"); action: "unsend" }
             StripAction { id: openAction; wanted: menu.wantOpen; label: qsTr("open"); action: "open" }
+            StripAction { id: downloadAction; wanted: menu.wantDownload; label: qsTr("download"); action: "download" }
         }
     }
 }

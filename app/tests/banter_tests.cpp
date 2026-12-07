@@ -1014,6 +1014,100 @@ private slots:
         QVERIFY(pdf.value("caption").toString().contains("KB"));
     }
 
+    void downloadsAPhotoOnTheMac() {
+        FakeMac mac;
+        Backend backend(mac.config());
+        backend.notifier()->setEnabled(false);
+        backend.start();
+        QVERIFY(waitLive(backend));
+        auto lake = [&] {
+            for (int i = 0; i < backend.threadModel()->rowCount(); ++i)
+                for (const QVariant &a : backend.threadModel()->get(i).value("attachments").toList())
+                    if (a.toMap().value("guid") == "att-lake")
+                        return a.toMap();
+            return QVariantMap();
+        };
+        backend.openChat(Climb);
+        QTRY_VERIFY_WITH_TIMEOUT(!lake().isEmpty(), 10000);
+        // Not on the Mac: its name, the caption, and Download on the Mac.
+        QVERIFY(!lake().value("image").toBool());
+        QCOMPARE(lake().value("label").toString(), QString("IMG_7031.HEIC"));
+        QCOMPARE(lake().value("caption").toString(), QString("Not downloaded on the Mac yet"));
+        QVERIFY(lake().value("downloadable").toBool());
+        QString message;
+        for (int i = 0; i < backend.threadModel()->rowCount(); ++i)
+            for (const QVariant &a : backend.threadModel()->get(i).value("attachments").toList())
+                if (a.toMap().value("guid") == "att-lake")
+                    message = backend.threadModel()->get(i).value("guid").toString();
+        QCOMPARE(backend.missingAttachment(message), QString("att-lake"));
+
+        QCOMPARE(backend.downloadAttachment("att-lake"), QString());
+        // Downloading… at once, and not offered again meanwhile.
+        QCOMPARE(lake().value("caption").toString(), QString("Downloading on the Mac…"));
+        QVERIFY(!lake().value("downloadable").toBool());
+        QCOMPARE(backend.downloadAttachment("att-lake"), QString());
+        // Then the photo, fetched like any other.
+        QTRY_VERIFY_WITH_TIMEOUT(lake().value("image").toBool(), 10000);
+        QCOMPARE(lake().value("caption").toString(), QString());
+        QVERIFY(!lake().value("downloadable").toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.cache()->attachment("att-lake", "thumb").isEmpty(), 10000);
+        QTRY_VERIFY(!lake().value("thumb").toString().isEmpty());
+        QCOMPARE(backend.missingAttachment(message), QString());
+        const QList<QJsonObject> asked = mac.requests("attachment.download");
+        QCOMPARE(asked.size(), 1);
+        QCOMPARE(asked[0].value("params").toObject().value("attachment").toString(), QString("att-lake"));
+        QVERIFY(!asked[0].value("params").toObject().value("client_id").toString().isEmpty());
+    }
+
+    void saysWhenTheMacCantDownload() {
+        auto lakeIn = [](Backend &backend) {
+            for (int i = 0; i < backend.threadModel()->rowCount(); ++i)
+                for (const QVariant &a : backend.threadModel()->get(i).value("attachments").toList())
+                    if (a.toMap().value("guid") == "att-lake")
+                        return a.toMap();
+            return QVariantMap();
+        };
+        {
+            // Messages on the Mac couldn't: it says so, and offers to try again.
+            FakeMac mac;
+            Backend backend(mac.config({"--download-fails"}));
+            backend.notifier()->setEnabled(false);
+            backend.start();
+            QVERIFY(waitLive(backend));
+            backend.openChat(Climb);
+            QTRY_VERIFY_WITH_TIMEOUT(!lakeIn(backend).isEmpty(), 10000);
+            QCOMPARE(backend.downloadAttachment("att-lake"), QString());
+            QTRY_VERIFY_WITH_TIMEOUT(lakeIn(backend).value("caption").toString().contains("couldn't download it"), 10000);
+            QVERIFY(lakeIn(backend).value("downloadable").toBool());
+            QVERIFY(!lakeIn(backend).value("image").toBool());
+        }
+        {
+            // Locked: said at once, nothing sent, nothing held.
+            FakeMac mac;
+            Backend backend(mac.config({"--caps", R"({"attachment.download":"locked"})"}));
+            backend.notifier()->setEnabled(false);
+            backend.start();
+            QVERIFY(waitLive(backend));
+            backend.openChat(Climb);
+            QTRY_VERIFY_WITH_TIMEOUT(!lakeIn(backend).isEmpty(), 10000);
+            QVERIFY(backend.downloadAttachment("att-lake").contains("locked"));
+            QTest::qWait(300);
+            QCOMPARE(mac.requests("attachment.download").size(), 0);
+            QCOMPARE(backend.store()->outbox().size(), 0);
+            QVERIFY(lakeIn(backend).value("downloadable").toBool());
+        }
+        {
+            // A banterd from before attachment.download: explained, never sent.
+            FakeMac mac;
+            Backend backend(mac.config({"--caps", R"({"attachment.download":"not_built"})"}));
+            backend.notifier()->setEnabled(false);
+            backend.start();
+            QVERIFY(waitLive(backend));
+            QCOMPARE(backend.downloadAttachment("att-lake"), QString("banterd can't do this yet."));
+            QCOMPARE(mac.requests("attachment.download").size(), 0);
+        }
+    }
+
     void downloadsAndChecksAttachments() {
         FakeMac mac;
         Backend backend(mac.config());

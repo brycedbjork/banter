@@ -40,9 +40,11 @@ public struct ChatTarget: Equatable {
 
 /// The write methods and their capability states (docs/protocol.md, `hello`).
 public enum Capability {
-    public static let writeMethods = ["send.text", "send.file", "chat.create", "react", "reply", "edit", "unsend", "chat.markRead", "typing.set"]
-    /// chat.create drives Messages' New Message window, so it needs what the rich actions need.
-    public static let richMethods = ["chat.create", "react", "reply", "edit", "unsend", "chat.markRead", "typing.set"]
+    public static let writeMethods = ["send.text", "send.file", "chat.create", "react", "reply", "edit", "unsend", "chat.markRead", "typing.set",
+                                      "attachment.download"]
+    /// chat.create drives Messages' New Message window, and attachment.download clicks a bubble in
+    /// its transcript, so they need what the rich actions need.
+    public static let richMethods = ["chat.create", "react", "reply", "edit", "unsend", "chat.markRead", "typing.set", "attachment.download"]
     public static let states: Set<String> = ["ok", "locked", "no_grant", "messages_down", "agent_down", "unknown", "not_built"]
 
     public static func all(_ state: String) -> [String: String] {
@@ -136,6 +138,9 @@ public protocol RichActions: AnyObject {
     /// Starts a conversation Messages doesn't have yet: a New Message to these handles with this
     /// text. With dryRun it stops just before Send and discards the draft.
     func compose(to handles: [String], text: String, allowSMS: Bool, dryRun: Bool) throws -> ComposeOutcome
+    /// Has Messages download an attachment it hasn't yet: part `part` of message `guid`, a file
+    /// Messages names `name`.
+    func download(_ chat: ChatTarget, guid: String, part: Int, name: String?) throws
 }
 
 /// What the New Message showed: the service Messages would send on, and how many recipients the
@@ -161,6 +166,7 @@ public final class NotBuiltRichActions: RichActions {
     public func setTyping(_ chat: ChatTarget, on: Bool) throws { throw no() }
     public func typingStatus() -> (chat: String?, active: Bool)? { nil }
     public func compose(to handles: [String], text: String, allowSMS: Bool, dryRun: Bool) throws -> ComposeOutcome { throw no() }
+    public func download(_ chat: ChatTarget, guid: String, part: Int, name: String?) throws { throw no() }
 }
 
 // MARK: - The Accessibility route, against an abstract Messages UI
@@ -240,6 +246,14 @@ public protocol MessagesUI: AnyObject {
     func composeRecipients() -> [String]
     /// Deletes the New Message, draft and all, with its row's own trash action.
     func discardNewMessage() throws
+    /// What Accessibility says a bubble is: "Maya, Image attached, IMG_0001.HEIC, Image, 4:51 PM"
+    /// for a photo the Mac doesn't have yet. Read to match a file name, never logged.
+    func label(_ el: Element) -> String
+    /// The transcript's bubbles whose label names this file. Once a photo is downloaded its
+    /// bubble shows the picture ("Includes picture") instead of the name.
+    func transcriptBubbles(naming name: String) -> [Element]
+    /// The button that dismisses an open alert showing one of these titles, if one is open.
+    func alertButton(showing titles: [String]) -> Element?
 }
 
 /// Localized action titles, read from ChatKit on the Mac; English defaults elsewhere.
@@ -252,6 +266,8 @@ public struct MessagesStrings {
     public var markAsUnread = "Mark as Unread"
     public var addEmojiTapback = "Add Emoji as Tapback"
     public var newMessage = "New Message"
+    /// The alert Messages shows when a click on an attachment can't download it.
+    public var downloadFailed = ["Unable to download Item", "Unable to download Image", "Unable to download Video"]
     public var to = "To:"
     /// The composer's placeholder names the service a New Message would go out on.
     public var servicePlaceholders: [String: String] = [
@@ -583,6 +599,58 @@ extension UIRichActions {
             } catch {
                 discardCompose()
                 throw error
+            }
+        }
+    }
+
+    /// How long to watch for Messages' "Unable to download" alert after the click.
+    static var downloadAlertWait: TimeInterval { 10 }
+
+    /// Messages downloads an attachment it doesn't have (one Messages in iCloud never fetched, or a
+    /// transfer that never started) only when its bubble is clicked, its own "Click to Download":
+    /// opening the chat with the bubble in view doesn't start it, and no menu offers it. So: open
+    /// the message, find the bubble that still names the file, press it, and watch for the alert
+    /// Messages shows when it can't, which is dismissed and reported. serve confirms the file in
+    /// chat.db. The chat's draft is kept, as for every action.
+    public func download(_ chat: ChatTarget, guid: String, part: Int, name: String?) throws {
+        let name = name?.trimmingCharacters(in: .whitespaces) ?? ""
+        try serialized {
+            try step("open the chat") { try openChat(chat) }
+            let field = try? ui.bodyField(timeout: 1.5)
+            let draft = field.map { ui.value($0) }
+            defer {
+                if let draft, let f = try? ui.bodyField(timeout: 1), ui.value(f) != draft { try? ui.setValue(f, draft) }
+            }
+            try step("open the message link") { try ui.open(.message(guid: guid, part: part)) }
+            // The bubble that names the file: the selected one when the link selected it, else any
+            // in view (a message with several photos shows one bubble each).
+            var bubble: UI.Element?
+            var waited: TimeInterval = 0
+            while bubble == nil {
+                if let cell = try? ui.selectedMessageCell(timeout: 0), name.isEmpty || ui.label(cell).contains(name) {
+                    bubble = cell
+                } else if !name.isEmpty {
+                    bubble = ui.transcriptBubbles(naming: name).first
+                }
+                if bubble != nil || waited >= 2 { break }
+                ui.sleep(0.1)
+                waited += 0.1
+            }
+            guard let bubble else {
+                throw fail(at: "find the attachment's bubble", "no bubble in view names the file")
+            }
+            try step("press the attachment") { try ui.press(bubble) }
+            waited = 0
+            while waited < Self.downloadAlertWait {
+                ui.sleep(0.25)
+                waited += 0.25
+                if let ok = ui.alertButton(showing: strings.downloadFailed) {
+                    try? ui.press(ok)
+                    throw BanterError("unconfirmed", "Messages couldn't download it (it showed \"\(strings.downloadFailed[0])\")",
+                                      reason: "download_failed")
+                }
+                // Downloading: the bubble stops naming the file once the picture is in.
+                if !name.isEmpty, ui.transcriptBubbles(naming: name).isEmpty { return }
             }
         }
     }

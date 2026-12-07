@@ -8,6 +8,7 @@ final class FakeUI: MessagesUI {
         var actions: [String] = []
         var selected = false
         var value = ""
+        var label = ""
         init(_ n: String) { name = n }
     }
     typealias Element = El
@@ -84,6 +85,20 @@ final class FakeUI: MessagesUI {
         if tapbacks.values.contains(where: { $0 === el }) { el.selected.toggle() }
         if el.name == "menu edit" { focused = replyField }
         if el.name == "menu Reply…" { replyOpen = true; replyField.value = ""; focused = replyField }
+        if el.label.contains(" attached, ") {
+            // Messages' click to download: the picture comes in, or the alert says it can't.
+            if downloadFails { alertOpen = true } else { el.label = "Someone, Includes picture, 4:51 PM" }
+        }
+        if el.name == "alert OK" { alertOpen = false }
+    }
+    var downloadFails = false
+    var alertOpen = false
+    func label(_ el: El) -> String { el.label }
+    func transcriptBubbles(naming name: String) -> [El] {
+        cells.values.filter { $0.label.contains(name) }.sorted { $0.name < $1.name }
+    }
+    func alertButton(showing titles: [String]) -> El? {
+        alertOpen && titles.contains("Unable to download Item") ? El("alert OK") : nil
     }
     func bodyField(timeout: TimeInterval) throws -> El {
         if composeOpen { return composeField }
@@ -289,6 +304,48 @@ final class ActionTests: XCTestCase {
             XCTAssertEqual((e as? BanterError)?.message,
                            "find the React action: Messages UI: the bubble offers no React or Tapback… action (it offers: Heart, Forward…)")
         }
+    }
+
+    func testDownloadPressesTheBubbleThatNamesTheFile() throws {
+        let ui = FakeUI()
+        let photo = ui.bubble("G20", part: 1, actions: ["AXPress", "AXShowMenu"])
+        photo.label = "Someone, Image attached, IMG_0001.HEIC, Image, 4:51 PM"
+        let other = ui.bubble("G20", part: 2, actions: ["AXPress", "AXShowMenu"])
+        other.label = "Someone, Image attached, IMG_0002.HEIC, Image, 4:51 PM"
+        try ui.open(.chat(chat))
+        ui.drafts[chat.guid]?.value = "half-written thought"
+        let a = UIRichActions(ui: ui)
+        try a.download(chat, guid: "G20", part: 1, name: "IMG_0001.HEIC")
+        XCTAssertEqual(ui.log.filter { $0.hasPrefix("press") }, ["press bubble G20"])
+        XCTAssertTrue(photo.label.contains("Includes picture"))
+        XCTAssertTrue(other.label.contains("IMG_0002.HEIC"))
+        XCTAssertEqual(ui.drafts[chat.guid]?.value, "half-written thought")
+
+        // The link selected some other bubble: the one naming the file is pressed instead.
+        ui.log = []
+        try a.download(chat, guid: "G20", part: 1, name: "IMG_0002.HEIC")
+        XCTAssertTrue(other.label.contains("Includes picture"))
+    }
+
+    func testDownloadReportsMessagesAlertAndDismissesIt() throws {
+        let ui = FakeUI()
+        let photo = ui.bubble("G21", actions: ["AXPress"])
+        photo.label = "Someone, Image attached, IMG_0003.HEIC, Image, 9:02 AM"
+        ui.downloadFails = true
+        let a = UIRichActions(ui: ui)
+        XCTAssertThrowsError(try a.download(chat, guid: "G21", part: 0, name: "IMG_0003.HEIC")) { e in
+            XCTAssertEqual((e as? BanterError)?.kind, "unconfirmed")
+            XCTAssertEqual((e as? BanterError)?.reason, "download_failed")
+        }
+        XCTAssertFalse(ui.alertOpen)
+        XCTAssertEqual(ui.log.filter { $0.hasPrefix("press") }, ["press bubble G21", "press alert OK"])
+
+        // No bubble names the file: nothing is pressed, and the step is named.
+        ui.log = []
+        XCTAssertThrowsError(try a.download(chat, guid: "G21", part: 0, name: "IMG_9999.HEIC")) { e in
+            XCTAssertEqual((e as? BanterError)?.message, "find the attachment's bubble: Messages UI: no bubble in view names the file")
+        }
+        XCTAssertFalse(ui.log.contains { $0.hasPrefix("press") })
     }
 
     func testAgentLogLineCarriesTheCause() {

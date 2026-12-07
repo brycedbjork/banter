@@ -208,6 +208,17 @@ public final class Server {
             return try writes.unsend(guid: try str(p, "guid"), part: Int(p["part"]?.int ?? 0), clientID: try clientID(p))
         case "chat.markRead":
             return try writes.markRead(chat: try str(p, "chat"), clientID: try clientID(p))
+        case "attachment.download":
+            let r = try writes.downloadAttachment(guid: try str(p, "attachment"), clientID: try clientID(p))
+            // The change feed only fingerprints recent rows, so say it here too: the app swaps the
+            // placeholder for the photo.
+            if let m = r["message"], let chat = m["chat"]?.string, let g = m["guid"]?.string, let rowid = m["rowid"]?.int {
+                feedQueue.async { [self] in
+                    guard subscribed, let feed else { return }
+                    emit(.changed(chat: chat, guid: g, rowid: rowid, what: "attachment"), feed.cursor)
+                }
+            }
+            return r
         case "typing.set":
             guard let on = p["on"]?.bool else { throw BanterError.bad("missing on") }
             return try writes.setTyping(chat: try str(p, "chat"), on: on)

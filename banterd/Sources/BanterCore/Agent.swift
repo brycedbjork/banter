@@ -256,6 +256,10 @@ public final class AgentService {
             let outcome = try rich.compose(to: handles, text: try str("text"), allowSMS: p["allow_sms"]?.bool ?? false,
                                            dryRun: p["dry_run"]?.bool ?? false)
             return ok(outcome.json.object ?? [])
+        case "attachment.download":
+            try require("attachment.download")
+            try rich.download(try chat(), guid: try str("guid"), part: part, name: p["name"]?.string)
+            return ok()
         case "typing.status":
             guard capabilities()["typing.set"] == "ok", let s = rich.typingStatus() else {
                 return .object([("known", .bool(false))])

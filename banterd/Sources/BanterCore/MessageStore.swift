@@ -649,6 +649,31 @@ public final class MessageStore {
         }
     }
 
+    /// Where an attachment sits: its message and chat, its part in that message (as `parts`
+    /// numbers it), the name Messages shows for it, and whether its file is on the Mac.
+    public struct AttachmentPlace: Equatable {
+        public var message: String
+        public var chat: String?
+        public var part: Int
+        public var name: String?
+        public var available: Bool
+        public var transferState: Int64
+    }
+
+    public func attachmentPlace(guid: String) throws -> AttachmentPlace? {
+        guard let r = try db.query("""
+            SELECT m.guid AS mguid, a.transfer_name, a.filename, IFNULL(a.transfer_state, 0) AS ts,
+                   (SELECT c.guid FROM chat_message_join cj JOIN chat c ON c.ROWID = cj.chat_id WHERE cj.message_id = m.ROWID LIMIT 1) AS chat_guid
+            FROM attachment a JOIN message_attachment_join j ON j.attachment_id = a.ROWID JOIN message m ON m.ROWID = j.message_id
+            WHERE a.guid = ? LIMIT 1
+            """, [.text(guid)]).first, let mguid = r.string("mguid") else { return nil }
+        guard let message = try message(guid: mguid),
+              let part = message["parts"]?.array?.first(where: { $0["attachment"]?["guid"]?.string == guid }) else { return nil }
+        return AttachmentPlace(message: mguid, chat: r.string("chat_guid"), part: Int(part["index"]?.int ?? 0),
+                               name: r.string("transfer_name") ?? r.string("filename").map { ($0 as NSString).lastPathComponent },
+                               available: part["attachment"]?["available"]?.bool ?? false, transferState: r.int("ts") ?? 0)
+    }
+
     /// A group's photo, from the attachment named in chat.properties' groupPhotoGuid.
     public func groupPhoto(chat: String) throws -> (Data, String)? {
         guard let c = try chatRow(guid: chat), let g = groupPhotoGUID(c.properties),

@@ -252,6 +252,7 @@ final class ComposingRich: RichActions {
     func markRead(_ chat: ChatTarget) throws {}
     func setTyping(_ chat: ChatTarget, on: Bool) throws {}
     func typingStatus() -> (chat: String?, active: Bool)? { nil }
+    func download(_ chat: ChatTarget, guid: String, part: Int, name: String?) throws {}
     func compose(to handles: [String], text: String, allowSMS: Bool, dryRun: Bool) throws -> ComposeOutcome {
         allowedSMS.append(allowSMS)
         if let refuse { throw refuse }

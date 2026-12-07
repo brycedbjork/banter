@@ -33,6 +33,7 @@ Item {
     property var actions: ({})
     signal pickAction(string action, var argument)
     signal viewImage(string guid) // a photo was clicked: show it in the lightbox
+    signal downloadRequested(string guid) // Download on the Mac was clicked
 
     readonly property bool isBubble: type === "message" || type === "pending"
     readonly property bool hasLink: type === "message" && !!link && !!link.url
@@ -173,12 +174,27 @@ Item {
                     }
                 }
 
-                Text {
-                    visible: !!attachment.modelData.caption
-                    text: attachment.modelData.caption
-                    color: theme.muted
-                    font.family: theme.font
-                    font.pixelSize: 11
+                // The caption, and for a photo or file the Mac doesn't have yet,
+                // Download on the Mac (d on the picked message).
+                Row {
+                    anchors.right: row.fromMe ? parent.right : undefined
+                    visible: !!attachment.modelData.caption || attachment.modelData.downloadable
+                    spacing: 8
+                    Text {
+                        anchors.verticalCenter: parent.verticalCenter
+                        visible: !!attachment.modelData.caption
+                        text: attachment.modelData.caption
+                        color: theme.muted
+                        font.family: theme.font
+                        font.pixelSize: 11
+                    }
+                    KeyChip {
+                        anchors.verticalCenter: parent.verticalCenter
+                        visible: !!attachment.modelData.downloadable
+                        text: row.picked ? qsTr("d download on the Mac") : qsTr("Download on the Mac")
+                        onClicked: row.downloadRequested(attachment.modelData.guid)
+                        HoverHandler { cursorShape: Qt.PointingHandCursor }
+                    }
                 }
             }
         }

@@ -920,6 +920,36 @@ void Backend::rebuildThread() {
                 row.insert(it.key(), it.value());
     m_threadModel->setRows(rows);
     emit threadChanged();
+    QTimer::singleShot(0, this, &Backend::autoDownload);
+}
+
+// Photos and files the Mac hasn't downloaded, in the chat that's open while
+// banter's window is focused: ask Messages for them one at a time, newest
+// first, at most AutoDownloadPerChat per chat opening. Each one clicks the photo
+// in Messages, which shows that chat there; banter has already marked it read
+// on opening, so nobody sees anything new. A failure is never retried
+// automatically; its "Download on the Mac" stays for a manual try.
+void Backend::autoDownload() {
+    if (!m_live || !m_windowActive || m_currentChat.isEmpty() || m_currentChat.startsWith("new:")
+        || capability("attachment.download") != "ok")
+        return;
+    for (auto it = m_macDownloads.cbegin(); it != m_macDownloads.cend(); ++it)
+        if (it.value() == "downloading")
+            return; // one at a time
+    if (m_autoDownloaded.value(m_currentChat) >= AutoDownloadPerChat)
+        return;
+    const QList<QVariantMap> rows = m_threadModel->rows();
+    for (auto row = rows.crbegin(); row != rows.crend(); ++row) {
+        for (const QVariant &value : row->value("attachments").toList()) {
+            const QVariantMap a = value.toMap();
+            const QString guid = a.value("guid").toString();
+            if (a.value("available").toBool() || guid.isEmpty() || m_macDownloads.contains(guid))
+                continue;
+            m_autoDownloaded[m_currentChat] += 1;
+            downloadAttachment(guid);
+            return;
+        }
+    }
 }
 
 QString Backend::typingName() const {
@@ -991,6 +1021,7 @@ void Backend::setCurrentChat(const QString &guid) {
     if (guid.isEmpty() || guid.startsWith("new:"))
         return;
     m_notifier->dismiss(guid);
+    m_autoDownloaded.remove(guid);
     if (m_windowActive && m_store->chat(guid).value("unread").toInt() > 0)
         markRead(guid);
 }
@@ -1052,6 +1083,7 @@ void Backend::setWindowActive(bool active) {
         m_notifier->dismiss(m_currentChat);
         if (m_store->chat(m_currentChat).value("unread").toInt() > 0)
             markRead(m_currentChat);
+        QTimer::singleShot(0, this, &Backend::autoDownload);
     }
 }
 

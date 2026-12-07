@@ -222,6 +222,7 @@ private:
     void setLive(bool live);
     void rebuildChats();
     void rebuildThread();
+    void autoDownload();
     void rebuildCurrentInfo();
     void scheduleRebuild();
     void setCurrentChat(const QString &guid);
@@ -297,6 +298,8 @@ private:
     mutable QHash<QString, Download> m_downloads; // guid|variant -> download
     // attachment guid -> "downloading", or why Messages on the Mac couldn't.
     QHash<QString, QString> m_macDownloads;
+    QHash<QString, int> m_autoDownloaded; // per chat, since it was last opened
+    static constexpr int AutoDownloadPerChat = 12;
 
     QTimer m_rebuild;
     QTimer m_ticker;

@@ -50,6 +50,7 @@
     "other": "%n waiting to send"
   },
   "15 minutes have passed": "15 minutes have passed",
+  "1–6 react": "1–6 react",
   "1–6 tapback": "1–6 tapback",
   "2 minutes have passed": "2 minutes have passed",
   "? keys": "? keys",
@@ -176,7 +177,7 @@
   "Showing what's saved on this machine. Retrying now.": "Showing what's saved on this machine. Retrying now.",
   "Someone": "Someone",
   "Sticker": "Sticker",
-  "Tapback": "Tapback",
+  "Tapback (WhatsApp: ❤️ 👍 👎 😂 😮 🙏)": "Tapback (WhatsApp: ❤️ 👍 👎 😂 😮 🙏)",
   "Tapbacks, replies, edits, read": "Tapbacks, replies, edits, read",
   "Tapbacks, replies, edits, unsends and mark-as-read are held here until it's unlocked.": "Tapbacks, replies, edits, unsends and mark-as-read are held here until it's unlocked.",
   "Tapbacks, replies, edits, unsends and mark-as-read need Accessibility on %1.": "Tapbacks, replies, edits, unsends and mark-as-read need Accessibility on %1.",

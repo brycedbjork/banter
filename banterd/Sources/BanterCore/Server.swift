@@ -157,8 +157,8 @@ public final class Server {
     }
 
     public func dispatch(_ method: String, _ p: JSON) throws -> JSON {
-        // Of the writes, only send.text reaches WhatsApp so far.
-        if Capability.writeMethods.contains(method), method != "send.text",
+        // The WhatsApp writes banterd can't do yet.
+        if Capability.writeMethods.contains(method), !Capability.whatsAppBuiltMethods.contains("whatsapp." + method),
            ["chat", "guid", "attachment"].contains(where: { WhatsAppID.isWhatsApp(p[$0]?.string ?? "") }) {
             throw BanterError("unavailable", "\(method) isn't built for WhatsApp yet", reason: "not_built")
         }
@@ -221,6 +221,13 @@ public final class Server {
             guard let data = Data(base64Encoded: p["data"]?.string ?? "") else { throw BanterError.bad("data must be base64") }
             guard data.count <= Media.chunkSize else { throw BanterError.bad("chunks are at most 256 KiB of base64") }
             return try writes.fileChunk(clientID: try clientID(p), offset: offset, data: data)
+        case "react" where WhatsAppID.isWhatsApp(p["chat"]?.string ?? ""):
+            return try writes.reactWhatsApp(chat: try str(p, "chat"), guid: try str(p, "guid"), kind: try str(p, "kind"), emoji: p["emoji"]?.string,
+                                            remove: p["remove"]?.bool ?? false, clientID: try clientID(p))
+        case "reply" where WhatsAppID.isWhatsApp(p["chat"]?.string ?? ""):
+            return try writes.replyWhatsApp(chat: try str(p, "chat"), guid: try str(p, "guid"), text: try str(p, "text"), clientID: try clientID(p))
+        case "chat.markRead" where WhatsAppID.isWhatsApp(p["chat"]?.string ?? ""):
+            return try writes.markReadWhatsApp(chat: try str(p, "chat"), clientID: try clientID(p))
         case "react":
             return try writes.react(chat: try str(p, "chat"), guid: try str(p, "guid"), part: Int(p["part"]?.int ?? 0),
                                     kind: try str(p, "kind"), emoji: p["emoji"]?.string, remove: p["remove"]?.bool ?? false, clientID: try clientID(p))

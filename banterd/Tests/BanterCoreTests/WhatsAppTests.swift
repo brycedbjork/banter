@@ -30,6 +30,22 @@ enum PB {
         return bytes(2, bytes(1, Data([0x01, 0x02])) + int(4, 1)) + bytes(7, items)
     }
 
+    /// Field 7 as WhatsApp for Mac writes the reaction sent from it: 7.2 {1 stanza, 2 emoji, 3 ms};
+    /// no emoji once taken back. `others` go in 7.1 beside it.
+    static func mine(_ emoji: String?, ms: UInt64, others: [(sender: String?, emoji: String, ms: UInt64)] = []) -> Data {
+        var items = Data()
+        for (i, r) in others.enumerated() {
+            var item = str(1, String(format: "3EB0%016X", i + 1))
+            if let s = r.sender { item += str(2, s) } else { item += int(6, 1) }
+            item += str(3, r.emoji) + int(4, r.ms) + int(5, 1) + int(7, 1)
+            items += bytes(1, item)
+        }
+        var own = str(1, "3EB0MINE0000000000000")
+        if let emoji { own += str(2, emoji) }
+        own += int(3, ms) + int(4, 1) + int(7, 0)
+        return bytes(2, bytes(1, Data([0x01, 0x02])) + int(4, 1)) + int(4, 2) + bytes(7, items + bytes(2, own))
+    }
+
     /// ZWAMEDIAITEM.ZMETADATA for a reply: quoted stanza id (5), its sender (6), its message (19).
     static func quote(stanza: String, sender: String, text: String) -> Data {
         str(5, stanza) + str(6, sender) + bytes(19, str(1, text)) + bytes(68, Data([0x0A, 0x01, 0x00]))
@@ -358,13 +374,50 @@ final class WhatsAppTests: XCTestCase {
         XCTAssertNil(WhatsAppID.jid(chat: "any;-;+14155550101"))
     }
 
+    func testOwnReactionFromThisMacWins() throws {
+        let f = try Fixture()
+        try f.standardCast()
+        let wa = try WAFixture(f)
+        let c = try wa.cast()
+        let m = try wa.message(c.dotSession, .init(text: "dinner at 8?", fromJID: c.dotLID,
+                                                   receipt: PB.mine("😂", ms: 2_000, others: [(c.dotLID, "👍", 1_000), (nil, "❤️", 1_500)])))
+        let s = try wa.store(f)
+        let r = try XCTUnwrap(try s.message(guid: "whatsapp:" + m.stanza)?["reactions"]?.array)
+        XCTAssertEqual(r.compactMap { $0["emoji"]?.string }, ["👍", "😂"], "the reaction from this Mac replaces the one relayed earlier")
+        XCTAssertEqual(r.compactMap { $0["from_me"]?.bool }, [false, true])
+        XCTAssertEqual(try s.myReaction(guid: "whatsapp:" + m.stanza), "😂")
+        try wa.setReceipt(m.pk, PB.mine(nil, ms: 3_000, others: [(c.dotLID, "👍", 1_000), (nil, "❤️", 1_500)]))
+        XCTAssertNil(try wa.store(f).myReaction(guid: "whatsapp:" + m.stanza), "taken back")
+    }
+
+    func testMessageRefHints() throws {
+        let f = try Fixture()
+        try f.standardCast()
+        let wa = try WAFixture(f)
+        let c = try wa.cast()
+        let a = try wa.message(c.dotSession, .init(text: "ok", fromJID: c.dotLID))
+        try wa.message(c.dotSession, .init(text: "ok", fromMe: true))
+        try wa.message(c.dotSession, .init(text: "ok", fromJID: c.dotLID))
+        let photo = try wa.message(c.dotSession, .init(text: nil, type: 1, fromJID: c.dotLID, media: .init(title: "the view")))
+        let s = try wa.store(f)
+        let ref = try s.messageRef(guid: "whatsapp:" + a.stanza)
+        XCTAssertEqual(ref.chat, "whatsapp:" + c.dotLID)
+        XCTAssertEqual(ref.hint, WhatsAppHint(fromMe: false, text: "ok", kind: "text", fromEnd: 1), "one later \"ok\" from them; yours doesn't count")
+        XCTAssertEqual(try s.messageRef(guid: "whatsapp:" + photo.stanza).hint, WhatsAppHint(fromMe: false, text: "the view", kind: "image"))
+        XCTAssertEqual(WhatsAppHint(json: ref.hint.json), ref.hint)
+        XCTAssertThrowsError(try s.messageRef(guid: "whatsapp:nope"))
+    }
+
     func testCapabilities() {
         var s = WriteTests.unlocked
         XCTAssertEqual(Capability.compute(s, richBuilt: true, whatsAppBuilt: true)["whatsapp.send.text"], "whatsapp_down")
         s.whatsAppRunning = true
         let caps = Capability.compute(s, richBuilt: true, whatsAppBuilt: true)
         XCTAssertEqual(caps["whatsapp.send.text"], "ok")
-        XCTAssertEqual(caps["whatsapp.react"], "not_built")
+        XCTAssertEqual(caps["whatsapp.react"], "ok")
+        XCTAssertEqual(caps["whatsapp.reply"], "ok")
+        XCTAssertEqual(caps["whatsapp.chat.markRead"], "ok")
+        XCTAssertEqual(caps["whatsapp.edit"], "not_built")
         s.screenLocked = true
         XCTAssertEqual(Capability.compute(s, richBuilt: true, whatsAppBuilt: true)["whatsapp.send.text"], "locked")
         s.accessibilityTrusted = false
@@ -380,6 +433,16 @@ final class FakeWhatsApp: WhatsAppDriver {
     var groupSession: Int64?
     var sent: [(String, Bool, String)] = []
     var dryRuns: [WhatsAppTarget] = []
+    var reacted: [(WhatsAppHint, String, Bool)] = []
+    var onReact: (WhatsAppHint, String, Bool) throws -> Void = { _, _, _ in }
+    var onReply: (WhatsAppHint, String) throws -> Void = { _, _ in }
+    var onMarkRead: (WhatsAppTarget) throws -> Void = { _ in }
+    func react(_ target: WhatsAppTarget, hint: WhatsAppHint, emoji: String, remove: Bool) throws {
+        reacted.append((hint, emoji, remove))
+        try onReact(hint, emoji, remove)
+    }
+    func reply(_ target: WhatsAppTarget, hint: WhatsAppHint, text: String) throws { try onReply(hint, text) }
+    func markRead(_ target: WhatsAppTarget) throws { try onMarkRead(target) }
     init(_ wa: WAFixture, session: Int64, groupSession: Int64? = nil) { self.wa = wa; self.session = session; self.groupSession = groupSession }
     var isBuilt: Bool { true }
     func sendText(_ t: WhatsAppTarget, text: String, dryRun: Bool) throws {
@@ -433,8 +496,7 @@ final class WhatsAppServeTests: XCTestCase {
         request(s, 5, "messages.page", .object([("chat", .string("whatsapp:" + w.group)), ("limit", .int(10))]))
         XCTAssertEqual(out.response(5)?["result"]?["messages"]?[0]?["parts"]?[0]?["text"]?.string, "the cabin has a sauna")
 
-        request(s, 6, "react", .object([("chat", .string("whatsapp:" + w.group)), ("guid", .string("whatsapp:x")), ("kind", .string("love")),
-                                        ("client_id", .string("c-1"))]))
+        request(s, 6, "edit", .object([("guid", .string("whatsapp:x")), ("text", .string("x")), ("client_id", .string("c-1"))]))
         XCTAssertEqual(out.response(6)?["error"]?["data"]?["reason"]?.string, "not_built")
 
         request(s, 7, "messages.page", .object([("chat", .string("whatsapp:nobody@s.whatsapp.net"))]))
@@ -482,6 +544,74 @@ final class WhatsAppServeTests: XCTestCase {
         request(s3, 11, "subscribe", .object([("cursor", .string(latest))]))
         XCTAssertNotNil(out.response(11)?["result"])
         XCTAssertNotNil(out.wait { $0["method"]?.string == "message.added" && $0["params"]?["message"]?["parts"]?[0]?["text"]?.string == "third" })
+    }
+
+    func agentWith(_ f: Fixture, _ driver: FakeWhatsApp) -> AgentClient {
+        var session = WriteTests.unlocked
+        session.whatsAppRunning = true
+        let sess = session
+        let service = AgentService(sender: NeverSender(), rich: NotBuiltRichActions(), session: { sess }, whatsApp: driver)
+        let path = f.paths.agentSocket
+        Thread.detachNewThread { try? service.serve(socketPath: path) }
+        let agent = AgentClient(path: path)
+        for _ in 0..<50 where (try? agent.call("ping", timeout: 1)) == nil { Thread.sleep(forTimeInterval: 0.05) }
+        return agent
+    }
+
+    func testReactReplyAndMarkReadThroughWhatsApp() throws {
+        let f = try Fixture()
+        try f.standardCast()
+        let wa = try WAFixture(f)
+        let w = try wa.cast()
+        let note = try wa.message(w.selfSession, .init(text: "pack the charger", fromMe: true, status: 8))
+        let driver = FakeWhatsApp(wa, session: w.selfSession)
+        let agent = agentWith(f, driver)
+        let writes = Writes(paths: f.paths, agent: agent, clientIDs: ClientIDStore(path: f.paths.clientIDs)) { try f.store() }
+        writes.deadlineScale = 0.2
+        writes.openWhatsApp = { try WhatsAppStore(root: wa.root, contacts: ContactBook(root: f.paths.addressBookRoot), caches: f.paths.caches) }
+        let me = "whatsapp:" + WAFixture.ownLID, guid = "whatsapp:" + note.stanza
+
+        // A tapback kind becomes WhatsApp's nearest emoji; the store confirms it.
+        driver.onReact = { _, emoji, remove in try wa.setReceipt(note.pk, PB.mine(remove ? nil : emoji, ms: UInt64(Date().timeIntervalSince1970 * 1000))) }
+        let r = try writes.reactWhatsApp(chat: me, guid: guid, kind: "love", emoji: nil, remove: false, clientID: "r-1")
+        XCTAssertEqual(r["state"]?.string, "confirmed")
+        XCTAssertEqual(r["message"]?["reactions"]?[0]?["emoji"]?.string, "❤️")
+        XCTAssertEqual(driver.reacted.last?.0, WhatsAppHint(fromMe: true, text: "pack the charger", kind: "text"))
+        // Already there: nothing reaches WhatsApp.
+        _ = try writes.reactWhatsApp(chat: me, guid: guid, kind: "emoji", emoji: "❤", remove: false, clientID: "r-2")
+        XCTAssertEqual(driver.reacted.count, 1)
+        let off = try writes.reactWhatsApp(chat: me, guid: guid, kind: "love", emoji: nil, remove: true, clientID: "r-3")
+        XCTAssertEqual(off["message"]?["reactions"]?.array?.count, 0)
+        XCTAssertEqual(driver.reacted.last?.2, true)
+        // A reaction WhatsApp never shows is unconfirmed, honestly.
+        driver.onReact = { _, _, _ in }
+        XCTAssertThrowsError(try writes.reactWhatsApp(chat: me, guid: guid, kind: "dislike", emoji: nil, remove: false, clientID: "r-4")) { e in
+            XCTAssertEqual((e as? BanterError)?.kind, "unconfirmed")
+        }
+        XCTAssertEqual(driver.reacted.last?.1, "👎")
+        XCTAssertThrowsError(try writes.reactWhatsApp(chat: "whatsapp:" + w.group, guid: guid, kind: "love", emoji: nil, remove: false, clientID: "r-5")) { e in
+            XCTAssertEqual((e as? BanterError)?.kind, "not_found", "the message isn't in that chat")
+        }
+
+        // A reply: a from-me row quoting it.
+        driver.onReply = { _, text in
+            try wa.message(w.selfSession, .init(text: text, fromMe: true, status: 1,
+                                                 media: .init(mime: "", size: 0, meta: PB.quote(stanza: note.stanza, sender: WAFixture.ownLID, text: "pack the charger"))))
+        }
+        let rep = try writes.replyWhatsApp(chat: me, guid: guid, text: "and the adapter", clientID: "p-1")
+        XCTAssertEqual(rep["message"]?["reply_to"]?["guid"]?.string, guid)
+        XCTAssertEqual(rep["message"]?["parts"]?[0]?["text"]?.string, "and the adapter")
+
+        // Mark read: confirmed by the unread count, and nothing reaches WhatsApp when it's read already.
+        let group = "whatsapp:" + w.group
+        driver.onMarkRead = { _ in _ = try wa.db.query("UPDATE ZWACHATSESSION SET ZUNREADCOUNT = 0 WHERE Z_PK = ?", [.int(w.groupSession)]) }
+        var marks = 0
+        let inner = driver.onMarkRead
+        driver.onMarkRead = { t in marks += 1; try inner(t) }
+        let read = try writes.markReadWhatsApp(chat: group, clientID: "m-1")
+        XCTAssertEqual(read["chat"]?["unread"]?.int, 0)
+        _ = try writes.markReadWhatsApp(chat: group, clientID: "m-2")
+        XCTAssertEqual(marks, 1)
     }
 
     func testSendTextThroughWhatsApp() throws {

@@ -33,10 +33,10 @@ import time
 CHUNK = 192 * 1024
 ALL_OK = {m: "ok" for m in ["send.text", "send.file", "chat.create", "react", "reply", "edit", "unsend",
                             "chat.markRead", "typing.set", "attachment.download"]}
-# WhatsApp chats have capabilities of their own; banterd builds only sending text there.
-ALL_OK.update({"whatsapp." + m: "not_built" for m in ["send.file", "react", "reply", "edit", "unsend", "chat.markRead",
-                                                      "typing.set", "attachment.download"]})
-ALL_OK["whatsapp.send.text"] = "ok"
+# WhatsApp chats have capabilities of their own; banterd builds sending text, reactions,
+# replies and mark read there.
+ALL_OK.update({"whatsapp." + m: "not_built" for m in ["send.file", "edit", "unsend", "typing.set", "attachment.download"]})
+ALL_OK.update({"whatsapp." + m: "ok" for m in ["send.text", "react", "reply", "chat.markRead"]})
 
 
 # Made-up people. Photos are drawn here as SVG so nothing real is involved.

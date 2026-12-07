@@ -25,7 +25,7 @@ Rectangle {
                                              [qsTr("On to the message"), qsTr("tab")], [qsTr("Cancel"), qsTr("esc")]] },
         { title: qsTr("COMPOSE"), keys: [[qsTr("Send"), "↵"], [qsTr("New line"), "⇧ ↵"],
                                          [qsTr("Attach file"), qsTr("ctrl o")], [qsTr("Paste image"), qsTr("ctrl v")]] },
-        { title: qsTr("ON A MESSAGE"), keys: [[qsTr("Pick a message"), qsTr("↑↓ · right-click")], [qsTr("Tapback"), "1–6"],
+        { title: qsTr("ON A MESSAGE"), keys: [[qsTr("Pick a message"), qsTr("↑↓ · right-click")], [qsTr("Tapback (WhatsApp: ❤️ 👍 👎 😂 😮 🙏)"), "1–6"],
                                               [qsTr("Reply in thread"), "r"], [qsTr("Edit / unsend"), "e / u"],
                                               [qsTr("Copy text"), "c"], [qsTr("Open attachment"), qsTr("space")],
                                               [qsTr("Download on the Mac"), "d"],

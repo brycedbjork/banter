@@ -1,7 +1,7 @@
 import QtQuick
 
 // What can be done to the picked message, in one slim strip: the six tapbacks
-// (1–6), then reply, copy, edit and unsend. It sits beside the bubble, in the
+// (1–6; on WhatsApp ❤️ 👍 👎 😂 😮 🙏), then reply, copy, edit and unsend. It sits beside the bubble, in the
 // empty side of the thread, so the messages around it stay readable. When
 // there isn't room for all of it there, only the tapbacks go beside it (the
 // hint row under the composer lists the keys for the rest); only when even
@@ -16,7 +16,8 @@ Item {
     signal action(string action, var argument)
 
     readonly property var kinds: ["love", "like", "dislike", "laugh", "emphasize", "question"]
-    readonly property var glyphs: ["♥", "👍", "👎", "😂", "‼", "?"]
+    // WhatsApp's own emoji on a WhatsApp message (banterd maps the keys to them).
+    readonly property var glyphs: actions.glyphs ? actions.glyphs : ["♥", "👍", "👎", "😂", "‼", "?"]
     readonly property bool fromMe: actions.fromMe === true
     // mapToItem() alone is evaluated once: name the geometry it depends on so
     // the strip follows the bubble when a thumbnail or photo above it loads.

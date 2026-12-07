@@ -316,7 +316,7 @@ public final class WhatsAppStore {
         """
         SELECT m.Z_PK AS pk, m.ZSTANZAID AS stanza, m.ZISFROMME AS from_me, m.ZMESSAGETYPE AS type,
                \(mcol("ZGROUPEVENTTYPE")) AS ge, m.ZMESSAGESTATUS AS status, m.ZMESSAGEDATE AS date, m.ZTEXT AS text,
-               m.ZFROMJID AS fromjid, m.ZSORT AS sort, gm.ZMEMBERJID AS member, s.ZCONTACTJID AS chatjid, s.ZSESSIONTYPE AS stype,
+               m.ZFROMJID AS fromjid, m.ZSORT AS sort, gm.ZMEMBERJID AS member, s.ZCONTACTJID AS chatjid, s.ZSESSIONTYPE AS stype, s.Z_PK AS session,
                i.Z_PK AS media, \(icol("ZMEDIALOCALPATH")) AS mpath, \(icol("ZXMPPTHUMBPATH")) AS tpath, \(icol("ZTHUMBNAILLOCALPATH")) AS tpath2,
                \(icol("ZTITLE")) AS title, \(icol("ZVCARDSTRING")) AS vcard, \(icol("ZVCARDNAME")) AS vname, \(icol("ZFILESIZE")) AS size,
                \(icol("ZMOVIEDURATION")) AS duration, \(icol("ZLATITUDE")) AS lat, \(icol("ZLONGITUDE")) AS lon, \(icol("ZMETADATA")) AS meta,
@@ -432,22 +432,36 @@ public final class WhatsAppStore {
     }
 
     /// Reactions WhatsApp keeps in the message's receipt info (field 7): who, which emoji, when.
+    /// Field 7.1 holds reactions as the server relayed them (field 6 set on your own); field 7.2
+    /// holds the one sent from this Mac ({1: its stanza id, 2: the emoji, 3: ms}), with no emoji
+    /// once taken back. WhatsApp allows one reaction per person, so your newest one wins.
     func reactions(_ receipt: Data?) -> [JSON] {
         guard let receipt, let top = Proto.fields(receipt) else { return [] }
         var out: [(Date?, JSON)] = []
+        var mine: [(Date?, String?)] = []
+        func item(_ emoji: String, fromMe: Bool, sender: String?, at: Date?) -> JSON {
+            .object([("kind", .string("emoji")), ("emoji", .string(emoji)), ("part", .int(0)), ("from_me", .bool(fromMe)),
+                     ("sender", fromMe ? .null : person(sender ?? "")), ("at", .str(AppleTime.iso(at)))])
+        }
         for container in Proto.all(top, 7) {
             guard let d = Proto.data(container), let list = Proto.fields(d) else { continue }
-            for item in Proto.all(list, 1) {
-                guard let id = Proto.data(item), let f = Proto.fields(id) else { continue }
-                guard let emoji = Proto.string(Proto.first(f, 3)), !emoji.isEmpty else { continue } // empty: taken back
+            for entry in Proto.all(list, 1) {
+                guard let id = Proto.data(entry), let f = Proto.fields(id) else { continue }
+                let emoji = Proto.string(Proto.first(f, 3)).flatMap { $0.isEmpty ? nil : $0 } // empty: taken back
                 let sender = Proto.string(Proto.first(f, 2))
                 let fromMe = Proto.int(Proto.first(f, 6)) == 1 || sender == nil || sender.map(ownJIDs.contains) == true
                 let at = Proto.int(Proto.first(f, 4)).map { Date(timeIntervalSince1970: Double($0) / 1000) }
-                out.append((at, .object([
-                    ("kind", .string("emoji")), ("emoji", .string(emoji)), ("part", .int(0)), ("from_me", .bool(fromMe)),
-                    ("sender", fromMe ? .null : person(sender ?? "")), ("at", .str(AppleTime.iso(at))),
-                ])))
+                if fromMe { mine.append((at, emoji)); continue }
+                if let emoji { out.append((at, item(emoji, fromMe: false, sender: sender, at: at))) }
             }
+            for entry in Proto.all(list, 2) {
+                guard let id = Proto.data(entry), let f = Proto.fields(id) else { continue }
+                let at = Proto.int(Proto.first(f, 3)).map { Date(timeIntervalSince1970: Double($0) / 1000) }
+                mine.append((at, Proto.string(Proto.first(f, 2)).flatMap { $0.isEmpty ? nil : $0 }))
+            }
+        }
+        if let newest = mine.max(by: { ($0.0 ?? .distantPast) < ($1.0 ?? .distantPast) }), let emoji = newest.1 {
+            out.append((newest.0, item(emoji, fromMe: true, sender: nil, at: newest.0)))
         }
         return out.sorted { ($0.0 ?? .distantPast) < ($1.0 ?? .distantPast) }.map { $0.1 }
     }
@@ -773,6 +787,82 @@ public final class WhatsAppStore {
         var names = [s.name, people[j]?.name].compactMap { $0 }
         if let card = contacts.contact(forHandle: phone), !card.name.isEmpty { names.append(card.name) }
         return WhatsAppTarget(phone: phone, isSelf: ownJIDs.contains(j), names: Array(Set(names)).sorted())
+    }
+
+    /// A message a write acts on: where it is and what agent needs to find its bubble.
+    public struct MessageRef {
+        public var pk: Int64
+        public var stanza: String
+        public var chat: String
+        public var fromMe: Bool
+        public var type: Int64
+        public var date: Date?
+        public var hint: WhatsAppHint
+    }
+
+    /// The text WhatsApp shows in a message's bubble: its text, or a photo's or video's caption.
+    func bubbleText(_ r: Row) -> String? {
+        let type = r.int("type") ?? 0
+        let text = r.string("text").flatMap { $0.isEmpty ? nil : $0 }
+        switch type {
+        case 0, 7: return text
+        case 1, 2, 11: return text ?? r.string("title").flatMap { $0.isEmpty ? nil : $0 }
+        default: return nil
+        }
+    }
+
+    public func messageRef(guid: String) throws -> MessageRef {
+        guard let stanza = WhatsAppID.stanza(message: guid),
+              let r = try db.query(messageSelect + " WHERE m.ZSTANZAID = ?", [.text(stanza)]).first,
+              let pk = r.int("pk"), let jid = r.string("chatjid") else { throw BanterError.notFound("no message \(guid)") }
+        let fromMe = r.bool("from_me")
+        let type = r.int("type") ?? 0
+        let text = bubbleText(r)
+        // Which of the bubbles with this text (and side) it is, counted from the newest: agent
+        // finds bubbles from the bottom of the chat up.
+        var fromEnd = 0
+        if let text, let session = r.int("session") {
+            for later in try db.query(messageSelect + " WHERE m.ZCHATSESSION = ? AND m.ZSORT > ? AND m.ZISFROMME = ? AND \(Self.visibleSQL)",
+                                      [.int(session), .int(r.int("sort") ?? 0), .int(fromMe ? 1 : 0)]) where bubbleText(later) == text {
+                fromEnd += 1
+            }
+        }
+        let kind: String
+        switch type {
+        case 0, 7: kind = "text"
+        case 1: kind = "image"
+        case 2, 11, 23, 43: kind = "video"
+        case 3: kind = "voice"
+        case 8: kind = "document"
+        case 15: kind = "sticker"
+        default: kind = "other"
+        }
+        return MessageRef(pk: pk, stanza: stanza, chat: WhatsAppID.chat(jid), fromMe: fromMe, type: type,
+                          date: Self.date(Self.double(r, "date")),
+                          hint: WhatsAppHint(fromMe: fromMe, text: text, kind: kind, fromEnd: fromEnd))
+    }
+
+    /// Your own reaction on a message (nil: none).
+    public func myReaction(guid: String) throws -> String? {
+        guard let m = try message(guid: guid) else { return nil }
+        return m["reactions"]?.array?.first { $0["from_me"]?.bool == true }?["emoji"]?.string
+    }
+
+    /// A from-me reply in that chat quoting `quoted` with that text, newer than `since`.
+    public func replyRow(chat id: String, quoted: String, text: String, since: Int64) throws -> JSON? {
+        guard let j = WhatsAppID.jid(chat: id), let q = WhatsAppID.stanza(message: quoted) else { return nil }
+        let want = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        for r in try db.query(messageSelect + " WHERE s.ZCONTACTJID = ? AND m.Z_PK > ? AND m.ZISFROMME = 1 ORDER BY m.Z_PK", [.text(j), .int(since)]) {
+            guard quotedStanza(r.data("meta")) == q, (bubbleText(r) ?? "").trimmingCharacters(in: .whitespacesAndNewlines) == want else { continue }
+            return build(r)
+        }
+        return nil
+    }
+
+    /// The chat's unread count as WhatsApp keeps it (-1: marked unread by hand).
+    public func unread(chat id: String) throws -> Int64? {
+        guard let j = WhatsAppID.jid(chat: id) else { return nil }
+        return try session(jid: j)?.unread
     }
 
     /// A from-me row in that chat with that text, newer than `since`.

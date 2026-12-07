@@ -17,8 +17,10 @@ public enum MacSession {
             locked = (d["CGSSessionScreenIsLocked"] as? Bool) ?? false
         }
         let running = !NSRunningApplication.runningApplications(withBundleIdentifier: messagesBundleID).isEmpty
+        let whatsApp = !NSRunningApplication.runningApplications(withBundleIdentifier: whatsAppBundleID).isEmpty
         return SessionState(onConsole: onConsole, screenLocked: locked, messagesRunning: running,
-                            accessibilityTrusted: AXIsProcessTrusted(), automation: automation(running: running))
+                            accessibilityTrusted: AXIsProcessTrusted(), automation: automation(running: running),
+                            whatsAppRunning: whatsApp)
     }
 
     /// The only code that prompts, run by `banterd grants` through the agent: shows macOS's

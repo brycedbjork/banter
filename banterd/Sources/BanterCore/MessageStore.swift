@@ -446,6 +446,12 @@ public final class MessageStore {
     public func chatExists(_ guid: String) throws -> Bool { try chatRow(guid: guid) != nil }
 
     public func chats(limit: Int, before: Date?) throws -> ([JSON], Bool) {
+        let (list, more) = try chatsDated(limit: limit, before: before)
+        return (list.map { $0.0 }, more)
+    }
+
+    /// Chats with their last activity, newest first: what chats.list merges with WhatsApp's.
+    public func chatsDated(limit: Int, before: Date?) throws -> ([(JSON, Date)], Bool) {
         let lim = max(1, min(limit, 500))
         var params: [SQLValue] = []
         var having = ""
@@ -460,7 +466,10 @@ public final class MessageStore {
             GROUP BY c.ROWID \(having) ORDER BY last_date DESC LIMIT ?
             """, params)
         let more = rows.count > lim
-        return (try rows.prefix(lim).map { try chatJSON(chatRow($0)) }, more)
+        return (try rows.prefix(lim).map { r in
+            let c = chatRow(r)
+            return (try chatJSON(c), AppleTime.date(fromChatDB: c.lastDate) ?? .distantPast)
+        }, more)
     }
 
     public func chat(guid: String) throws -> JSON? {

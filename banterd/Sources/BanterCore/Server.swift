@@ -31,6 +31,10 @@ public final class Server {
     let writeQueue = DispatchQueue(label: "banterd.writes", attributes: .concurrent)
     var reads: MessageStore?
     var feed: ChangeFeed?
+    /// WhatsApp's store for reads (readQueue); the feed holds its own.
+    var whatsApp: WhatsAppStore?
+    var lastWhatsApp: JSON = .null
+    var whatsAppRunning: Bool?
     var subscribed = false
     var lastCaps: [String: String] = [:]
     var lastTyping: (String?, Bool)?
@@ -47,9 +51,16 @@ public final class Server {
         self.writes = Writes(paths: paths, agent: self.agent, clientIDs: ClientIDStore(path: paths.clientIDs)) {
             try MessageStore(paths: paths, contacts: contacts)
         }
+        writes.openWhatsApp = { try WhatsAppStore(root: paths.whatsApp, contacts: contacts, caches: paths.caches) }
+        do {
+            whatsApp = try WhatsAppStore(root: paths.whatsApp, contacts: contacts, caches: paths.caches)
+        } catch {
+            log("WhatsApp store: \(error)")
+        }
         do {
             reads = try MessageStore(paths: paths, contacts: contacts)
-            feed = try ChangeFeed(store: try MessageStore(paths: paths, contacts: contacts))
+            let waFeed = whatsApp == nil ? nil : try? WhatsAppStore(root: paths.whatsApp, contacts: contacts, caches: paths.caches)
+            feed = try ChangeFeed(store: try MessageStore(paths: paths, contacts: contacts), whatsApp: waFeed)
         } catch let e as BanterError {
             openError = e
         } catch {
@@ -146,6 +157,11 @@ public final class Server {
     }
 
     public func dispatch(_ method: String, _ p: JSON) throws -> JSON {
+        // Of the writes, only send.text reaches WhatsApp so far.
+        if Capability.writeMethods.contains(method), method != "send.text",
+           ["chat", "guid", "attachment"].contains(where: { WhatsAppID.isWhatsApp(p[$0]?.string ?? "") }) {
+            throw BanterError("unavailable", "\(method) isn't built for WhatsApp yet", reason: "not_built")
+        }
         switch method {
         case "hello": return try hello(p)
         case "subscribe": return try subscribe(p)
@@ -155,7 +171,7 @@ public final class Server {
                 guard let d = AppleTime.parseISO(b) else { throw BanterError.bad("before must be an ISO time") }
                 before = d
             }
-            let (chats, more) = try store().chats(limit: Int(p["limit"]?.int ?? 50), before: before)
+            let (chats, more) = try mergedChats(limit: Int(p["limit"]?.int ?? 50), before: before)
             return .object([("chats", .array(chats)), ("more", .bool(more))])
         case "chats.find":
             let handles = try Handles.parse(try strings(p, "to"))
@@ -168,22 +184,29 @@ public final class Server {
                 .object([("contact_id", .string(c.id)), ("name", .string(c.name)),
                          ("handles", .array(c.handles.map { .string(Handles.normalize($0) ?? $0) })), ("photo_hash", .str(c.photoHash))])
             }))])
+        case "messages.page" where WhatsAppID.isWhatsApp(p["chat"]?.string ?? ""):
+            let (msgs, more) = try wa().messagesPage(chat: try str(p, "chat"), beforeRowID: p["before_rowid"]?.int, limit: Int(p["limit"]?.int ?? 50))
+            return .object([("messages", .array(msgs)), ("more", .bool(more))])
         case "messages.page":
             let (msgs, more) = try store().messagesPage(chat: try str(p, "chat"), beforeRowID: p["before_rowid"]?.int, limit: Int(p["limit"]?.int ?? 50))
             return .object([("messages", .array(msgs)), ("more", .bool(more))])
         case "messages.search":
-            let msgs = try store().search(query: try str(p, "query"), chat: p["chat"]?.string, limit: Int(p["limit"]?.int ?? 50))
+            let msgs = try mergedSearch(query: try str(p, "query"), chat: p["chat"]?.string, limit: Int(p["limit"]?.int ?? 50))
             return .object([("messages", .array(msgs))])
         case "attachment.get":
             let variant = p["variant"]?.string ?? "original"
             guard ["original", "jpeg", "thumb"].contains(variant) else { throw BanterError.bad("variant must be original, jpeg or thumb") }
-            let f = try store().attachmentFile(guid: try str(p, "guid"), variant: variant)
+            let guid = try str(p, "guid")
+            let f = WhatsAppID.isWhatsApp(guid) ? try wa().attachmentFile(guid: guid, variant: variant)
+                                                : try store().attachmentFile(guid: guid, variant: variant)
             let offset = p["offset"]?.int ?? 0
             guard offset >= 0, offset <= f.size else { throw BanterError.bad("offset past the end") }
             let (data, done) = try f.chunk(at: offset)
             return .object([("size", .int(f.size)), ("sha256", .string(f.sha256)), ("mime", .string(f.mime)),
                             ("offset", .int(offset)), ("data", .string(data.base64EncodedString())), ("done", .bool(done))])
         case "contact.photo": return try contactPhoto(p)
+        case "send.text" where WhatsAppID.isWhatsApp(p["chat"]?.string ?? ""):
+            return try writes.sendWhatsAppText(chat: try str(p, "chat"), text: try str(p, "text"), clientID: try clientID(p))
         case "send.text":
             return try writes.sendText(chat: try str(p, "chat"), text: try str(p, "text"), clientID: try clientID(p))
         case "chat.create":
@@ -228,9 +251,49 @@ public final class Server {
     }
 
     func capabilities() -> [String: String] {
-        var caps = agent.capabilities()
+        let (agentCaps, session) = agent.status()
+        var caps = agentCaps
+        if let r = session?["whatsapp_running"]?.bool { whatsAppRunning = r } else if session != nil { whatsAppRunning = nil }
         for m in Capability.writeMethods where caps[m] == nil { caps[m] = "unknown" }
+        // An agent that predates WhatsApp says nothing about it: it can't send there.
+        if session != nil, session?["whatsapp_running"] == nil {
+            for m in Capability.whatsAppMethods { caps[m] = "not_built" }
+        }
+        if whatsApp == nil { for m in Capability.whatsAppMethods { caps[m] = "not_built" } }
         return caps
+    }
+
+    func wa() throws -> WhatsAppStore {
+        if let w = whatsApp { return w }
+        throw BanterError.notFound("this Mac has no WhatsApp store")
+    }
+
+    /// WhatsApp's state for the app's footer: whether it's running on the Mac (it only syncs
+    /// then), and when its store last changed. null when this Mac has no WhatsApp.
+    func whatsAppStatus() -> JSON {
+        guard let w = whatsApp else { return .null }
+        return .object([("running", whatsAppRunning.map(JSON.bool) ?? .null), ("synced", .str(AppleTime.iso(w.lastWrite())))])
+    }
+
+    /// Both stores' chats, newest activity first.
+    func mergedChats(limit: Int, before: Date?) throws -> ([JSON], Bool) {
+        let lim = max(1, min(limit, 500))
+        let (mine, moreMine) = try store().chatsDated(limit: lim, before: before)
+        guard let w = whatsApp else { return (mine.map { $0.0 }, moreMine) }
+        let (theirs, moreTheirs) = (try? w.chatsDated(limit: lim, before: before)) ?? ([], false)
+        let all = (mine + theirs).sorted { $0.1 > $1.1 }
+        return (all.prefix(lim).map { $0.0 }, moreMine || moreTheirs || all.count > lim)
+    }
+
+    /// Both stores' hits, newest first. A chat id searches only its own store.
+    func mergedSearch(query: String, chat: String?, limit: Int) throws -> [JSON] {
+        let lim = max(1, min(limit, 200))
+        if let chat, WhatsAppID.isWhatsApp(chat) { return try wa().searchDated(query: query, chat: chat, limit: lim).map { $0.0 } }
+        let mine = try store().search(query: query, chat: chat, limit: lim)
+        guard chat == nil, let w = whatsApp else { return mine }
+        let dated = mine.map { m in (m, m["sent"]?.string.flatMap(AppleTime.parseISO) ?? .distantPast) }
+        let theirs = (try? w.searchDated(query: query, chat: nil, limit: lim)) ?? []
+        return (dated + theirs).sorted { $0.1 > $1.1 }.prefix(lim).map { $0.0 }
     }
 
     func hello(_ p: JSON) throws -> JSON {
@@ -247,6 +310,7 @@ public final class Server {
             ("db_id", .string(feed?.dbID ?? "")),
             ("capabilities", Capability.json(caps)),
             ("cursor", .string(feed?.cursor.token ?? "")),
+            ("whatsapp", whatsAppStatusTracked()),
         ])
     }
 
@@ -269,17 +333,22 @@ public final class Server {
 
     func emit(_ e: ChangeEvent, _ cursor: Cursor) {
         guard let store = feed?.store else { return }
+        let wa = feed?.whatsApp?.store
+        func message(_ chat: String, _ rowid: Int64) throws -> JSON? {
+            if WhatsAppID.isWhatsApp(chat) { return try wa?.messages(pks: [rowid]).first }
+            return try store.messages(rowids: [rowid]).first
+        }
         do {
             switch e {
             case .added(let chat, let rowid):
-                guard let m = try store.messages(rowids: [rowid]).first else { return }
+                guard let m = try message(chat, rowid) else { return }
                 notify("message.added", .object([("chat", .string(chat)), ("message", m), ("cursor", .string(cursor.token))]))
             case .changed(let chat, let guid, let rowid, let what):
-                guard let m = try store.messages(rowids: [rowid]).first else { return }
+                guard let m = try message(chat, rowid) else { return }
                 notify("message.changed", .object([("chat", .string(chat)), ("guid", .string(guid)), ("what", .string(what)),
                                                    ("message", m), ("cursor", .string(cursor.token))]))
             case .chatChanged(let chat):
-                guard let c = try store.chat(guid: chat) else { return }
+                guard let c = WhatsAppID.isWhatsApp(chat) ? try wa?.chat(id: chat) : try store.chat(guid: chat) else { return }
                 notify("chat.changed", .object([("chat", c), ("cursor", .string(cursor.token))]))
             }
         } catch {
@@ -301,7 +370,20 @@ public final class Server {
                 sources = contacts.photoSources(id: c.id)
             }
         }
-        if let chat = p["chat"]?.string {
+        if let chat = p["chat"]?.string, WhatsAppID.isWhatsApp(chat) {
+            // A WhatsApp group's picture, or the person's (their Contacts photo first).
+            let w = try wa()
+            guard let c = try w.chat(id: chat) else { throw BanterError.notFound("no chat \(chat)") }
+            if c["is_group"]?.bool == true {
+                if let (d, h) = w.picture(jid: WhatsAppID.jid(chat: chat) ?? "") { data = d; hash = h; sources = [PhotoSource(data: d)] }
+            } else if let pid = c["participants"]?[0]?["contact_id"]?.string, let card = contacts.contact(id: pid) {
+                load(card)
+            } else if let (d, h) = w.picture(jid: WhatsAppID.jid(chat: chat) ?? "") {
+                data = d; hash = h; sources = [PhotoSource(data: d)]
+            }
+        } else if let cid = p["contact_id"]?.string, WhatsAppID.isWhatsApp(cid) {
+            if let (d, h) = try wa().picture(jid: String(cid.dropFirst(WhatsAppID.prefix.count))) { data = d; hash = h; sources = [PhotoSource(data: d)] }
+        } else if let chat = p["chat"]?.string {
             if let (d, h) = try store().groupPhoto(chat: chat) { data = d; hash = h; sources = [PhotoSource(data: d)] }
             else if let s = try? store(), let row = try s.chatRow(guid: chat), row.style != 43,
                     let h = try s.participants(chatRowID: row.rowid).first, let c = contacts.contact(forHandle: h) {
@@ -344,7 +426,7 @@ public final class Server {
                 }
             }
             if ticks % 20 == 0 { checkContacts() }
-            if ticks % 40 == 0 { checkCapabilities() }
+            if ticks % 40 == 0 { checkCapabilities(); checkWhatsApp() }
             if ticks % 8 == 0, lastCaps["typing.set"] == "ok" { checkTyping() }
         }
         timer.resume()
@@ -373,6 +455,25 @@ public final class Server {
             lastCaps = caps
             notify("capabilities.changed", .object([("capabilities", Capability.json(caps))]))
         }
+    }
+
+    /// Tracks what hello last said about WhatsApp, so whatsapp.changed goes out only on a change.
+    func whatsAppStatusTracked() -> JSON {
+        let s = whatsAppStatus()
+        lastWhatsApp = s
+        return s
+    }
+
+    /// whatsapp.changed: WhatsApp started or quit on the Mac, or, while it isn't running, its
+    /// store changed anyway (a sync at quit).
+    func checkWhatsApp() {
+        guard subscribed, whatsApp != nil else { return }
+        let s = whatsAppStatus()
+        let runningChanged = s["running"] != lastWhatsApp["running"]
+        let syncedChanged = s["running"]?.bool != true && s["synced"] != lastWhatsApp["synced"]
+        guard runningChanged || syncedChanged else { return }
+        lastWhatsApp = s
+        notify("whatsapp.changed", .object([("whatsapp", s)]))
     }
 
     func checkTyping() {

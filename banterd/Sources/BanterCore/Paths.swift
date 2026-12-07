@@ -12,6 +12,8 @@ public struct BanterPaths {
     /// (error 25) for a file it can't read, such as one under Application Support; it reads
     /// the Pictures folder. Messages copies each file into its own Attachments when it sends.
     public var outbox: String
+    /// WhatsApp for Mac's group container: ChatStorage.sqlite, ContactsV2.sqlite, media.
+    public var whatsApp: String
 
     public init(home: String = NSHomeDirectory()) {
         self.home = home
@@ -21,6 +23,7 @@ public struct BanterPaths {
         caches = home + "/Library/Caches/banterd"
         pinning = home + "/Library/Preferences/com.apple.messages.pinning.plist"
         outbox = home + "/Pictures/.banterd-outbox"
+        whatsApp = WhatsAppStore.defaultRoot(home: home)
     }
 
     public static func fromEnvironment() -> BanterPaths {
@@ -31,6 +34,7 @@ public struct BanterPaths {
         if let v = env["BANTERD_SUPPORT"] { p.support = v }
         if let v = env["BANTERD_CACHES"] { p.caches = v }
         if let v = env["BANTERD_OUTBOX"] { p.outbox = v }
+        if let v = env["BANTERD_WHATSAPP"] { p.whatsApp = v }
         return p
     }
 

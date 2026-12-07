@@ -87,7 +87,8 @@ Times are ISO 8601 UTC strings (`2026-12-04T22:16:03.120Z`). chat.db stores nano
 // Attachment
 { "guid": "…", "name": "IMG_4417.HEIC", "mime": "image/heic", "uti": "public.heic",
   "size": 2412331, "width": 4032, "height": 3024, "duration": null,
-  "is_sticker": false, "is_voice": false, "available": true }   // available false: not downloaded to the Mac yet
+  "is_sticker": false, "is_voice": false, "available": true,    // available false: not downloaded to the Mac yet
+  "thumb": true }                                                // WhatsApp only: whether attachment.get thumb answers
 ```
 
 A WhatsApp chat's and message's `service` is always `WhatsApp`; the same person on Messages and on WhatsApp is two chats. Otherwise a chat's `service` is the service of its recent messages, not chat.db's `service_name` (which keeps whatever the chat started on, so a chat that once fell back to SMS stays "SMS" there): the service of our newest message among the chat's last 20, else of the newest message, else `service_name`. A message's own `service` is the one it went over.
@@ -106,8 +107,8 @@ Tapbacks that reached the Mac as plain text are folded the same way. When someon
 - `delivered` and `read` on our messages come from WhatsApp's status (delivered, read); WhatsApp keeps no time for them, so they carry the sent time. Incoming messages have `read` null.
 - `reactions` are all `kind: "emoji"` with the emoji. `reply_to` is the quoted message (`part` 0). `edits` stay empty; a deleted message is `kind: "unsent_notice"`.
 - Group joins are `group_event` `added`; other group changes are `changed`. WhatsApp's system notices (encryption, disappearing messages and the like) aren't sent.
-- `link_preview` carries the URL and WhatsApp's title, with no image.
-- Attachments: images, videos, voice notes (`is_voice`), documents, stickers (`is_sticker`) and GIFs. WhatsApp for Mac downloads originals only when someone opens them, so most are `available: false`; `attachment.get` `thumb` then answers WhatsApp's own small preview (a JPEG of about 72 px) where it has one, and `not_found` otherwise.
+- `link_preview`: for a link message, what WhatsApp fetched: the URL, its title, its description as `summary`, the URL's host as `site`, and as `image` the message's own attachment guid when WhatsApp kept the preview's picture (`attachment.get` `thumb` serves it, a JPEG of 60 to 140 px; it is never one of the message's `parts`). A text message with a link WhatsApp made no preview for (sent before the preview loaded, say) gets one too, with the first link's URL and host and no title or image. `icon` is always null.
+- Attachments: images, videos, voice notes (`is_voice`), documents, stickers (`is_sticker`) and GIFs. WhatsApp for Mac downloads originals only when someone opens them, so most are `available: false`. Each carries `thumb`, whether `attachment.get` `thumb` answers: from the original when it's on the Mac, else WhatsApp's own small preview, a JPEG of about 72 px that is a centre crop of a photo or video and a picture of a document's first page. `width` and `height` are the original's, so the preview can be shown at its shape. Messages' attachments leave `thumb` out: there, `thumb` answers for a photo or video exactly when it's `available`.
 
 ## Session
 

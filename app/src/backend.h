@@ -185,6 +185,8 @@ public:
     static QString formatListTime(const QString &iso);
     static QString formatDayDivider(const QDateTime &time);
     static QString formatSize(qint64 bytes);
+    static QString fileMark(const QString &name, const QString &mime);
+    static QString fileDetail(const QString &name, const QString &mime, qint64 bytes);
     QString photoFor(const QString &contactId, const QString &chat, const QString &hash) const;
 
 signals:

@@ -33,10 +33,14 @@ Item {
     property var actions: ({})
     signal pickAction(string action, var argument)
     signal viewImage(string guid) // a photo was clicked: show it in the lightbox
+    signal openFile(string guid) // a file's card was clicked: open it in the default app
     signal downloadRequested(string guid) // Download on the Mac was clicked
 
     readonly property bool isBubble: type === "message" || type === "pending"
     readonly property bool hasLink: type === "message" && !!link && !!link.url
+    // WhatsApp's link images are small (about 72 px): they sit beside the title, not above it.
+    readonly property bool smallLinkImage: linkProbe.status === Image.Ready && linkProbe.implicitWidth > 0
+                                           && linkProbe.implicitWidth < 200
     readonly property real maxWidth: Math.max(160, width * 0.68)
     readonly property color bubbleColor: !fromMe ? theme.recv : sms ? theme.green : theme.accent
     readonly property color bubbleText: !fromMe ? theme.fg : sms ? theme.onGreen : theme.onAccent
@@ -107,8 +111,9 @@ Item {
                 // Photos keep their shape, whole: as wide as fits up to 320 px, and
                 // no taller than 360 px (a tall one is narrower instead).
                 // The loaded thumbnail's own shape wins over the Mac's numbers, which
-                // can be the sensor's before rotation.
-                readonly property real aspect: photo.status === Image.Ready && photo.implicitWidth > 0
+                // can be the sensor's before rotation; but a stand-in (WhatsApp's small
+                // square crop of a photo not on the Mac) takes the photo's own shape.
+                readonly property real aspect: !attachment.modelData.standIn && photo.status === Image.Ready && photo.implicitWidth > 0
                                                ? photo.implicitHeight / photo.implicitWidth
                                                : attachment.modelData.aspect > 0 ? attachment.modelData.aspect : 0.66
                 readonly property real shown: Math.min(320, row.maxWidth, 360 / aspect)
@@ -126,7 +131,7 @@ Item {
                         anchors.margins: parent.border.width
                         source: attachment.modelData.thumb || ""
                         sourceSize: Qt.size(720, 720) // a bound; the image keeps its shape
-                        fillMode: Image.PreserveAspectFit
+                        fillMode: attachment.modelData.standIn ? Image.PreserveAspectCrop : Image.PreserveAspectFit
                         asynchronous: true
                     }
                     HoverHandler { cursorShape: Qt.PointingHandCursor }
@@ -156,20 +161,73 @@ Item {
                     }
                 }
 
+                // Any other file: a card with a picture of its first page when the Mac has
+                // one (WhatsApp keeps one for most documents), else its kind; its name, kind
+                // and size. A click opens it, once it's on the Mac.
                 Rectangle {
+                    id: fileCard
+                    objectName: "fileCard"
                     visible: !attachment.modelData.image
-                    width: Math.min(fileLabel.implicitWidth + 24, row.maxWidth)
-                    height: fileLabel.implicitHeight + 18
+                    width: Math.min(Math.max(fileName.implicitWidth, fileDetail.implicitWidth) + 74, 300, row.maxWidth)
+                    height: Math.max(markBox.height, fileText.implicitHeight) + 20
                     color: row.fromMe ? row.bubbleColor : theme.recv
-                    Text {
-                        id: fileLabel
-                        x: 12; y: 9
-                        width: parent.width - 24
-                        elide: Text.ElideMiddle
-                        text: (attachment.modelData.mime.startsWith("audio/") ? "▶ " : "▤ ") + attachment.modelData.label
-                        color: row.fromMe ? row.bubbleText : theme.fg
-                        font.family: theme.font
-                        font.pixelSize: 14
+                    Rectangle {
+                        id: markBox
+                        x: 10; y: 10
+                        width: 40; height: 52
+                        clip: true
+                        color: page.status === Image.Ready ? "white" : row.fromMe ? Qt.rgba(0, 0, 0, 0.14) : theme.deep
+                        Image {
+                            id: page
+                            anchors.fill: parent
+                            visible: !!attachment.modelData.pagePreview
+                            source: attachment.modelData.pagePreview ? attachment.modelData.thumb || "" : ""
+                            sourceSize: Qt.size(80, 104)
+                            fillMode: Image.PreserveAspectCrop
+                            verticalAlignment: Image.AlignTop
+                            asynchronous: true
+                        }
+                        Text {
+                            anchors.centerIn: parent
+                            visible: page.status !== Image.Ready
+                            text: attachment.modelData.kindMark || "▤"
+                            color: row.fromMe ? row.bubbleText : theme.muted
+                            font.family: theme.font
+                            font.pixelSize: 11
+                            font.weight: Font.DemiBold
+                        }
+                    }
+                    Column {
+                        id: fileText
+                        x: markBox.x + markBox.width + 12
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: parent.width - x - 12
+                        spacing: 3
+                        Text {
+                            id: fileName
+                            width: parent.width
+                            elide: Text.ElideMiddle
+                            text: attachment.modelData.label
+                            textFormat: Text.PlainText
+                            color: row.fromMe ? row.bubbleText : theme.fg
+                            font.family: theme.font
+                            font.pixelSize: 14
+                        }
+                        Text {
+                            id: fileDetail
+                            width: parent.width
+                            elide: Text.ElideRight
+                            text: attachment.modelData.detail || attachment.modelData.size || ""
+                            color: row.fromMe ? row.bubbleText : theme.muted
+                            opacity: row.fromMe ? 0.75 : 1
+                            font.family: theme.font
+                            font.pixelSize: 11
+                        }
+                    }
+                    HoverHandler { cursorShape: attachment.modelData.available ? Qt.PointingHandCursor : Qt.ArrowCursor }
+                    TapHandler {
+                        enabled: !!attachment.modelData.available
+                        onTapped: row.openFile(attachment.modelData.guid)
                     }
                 }
 
@@ -259,8 +317,16 @@ Item {
                         id: cardColumn
                         width: parent.width
 
+                        // Reads the image's own size, to tell a banner from a small one.
+                        Image {
+                            id: linkProbe
+                            visible: false
+                            source: row.hasLink ? row.link.image || "" : ""
+                            asynchronous: true
+                        }
+
                         Rectangle {
-                            visible: row.hasLink && row.link.hasImage
+                            visible: row.hasLink && row.link.hasImage && !row.smallLinkImage
                             x: 1; y: 1
                             width: parent.width - 2
                             height: Math.round(width / 1.91)
@@ -274,47 +340,69 @@ Item {
                             }
                         }
 
-                        Column {
-                            x: 12
-                            width: parent.width - 24
-                            topPadding: 9
-                            bottomPadding: 10
-                            spacing: 3
+                        Item {
+                            width: parent.width
+                            height: Math.max(cardText.height, smallImage.visible ? smallImage.height + 20 : 0)
 
-                            Text {
-                                width: parent.width
-                                text: row.hasLink ? (row.link.title || row.link.url) : ""
-                                wrapMode: Text.Wrap
-                                maximumLineCount: 2
-                                elide: Text.ElideRight
-                                textFormat: Text.PlainText
-                                color: theme.fg
-                                font.family: theme.font
-                                font.pixelSize: 14
-                                font.weight: Font.DemiBold
-                            }
-
-                            Row {
-                                spacing: 6
-                                width: parent.width
+                            Rectangle {
+                                id: smallImage
+                                visible: row.smallLinkImage
+                                x: 10; y: 10
+                                width: 56; height: 56
+                                clip: true
+                                color: theme.deep
                                 Image {
-                                    id: siteIcon
-                                    visible: row.hasLink && !!row.link.icon
-                                    width: 14; height: 14
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    source: row.hasLink ? row.link.icon || "" : ""
-                                    sourceSize: Qt.size(28, 28)
-                                    fillMode: Image.PreserveAspectFit
+                                    anchors.fill: parent
+                                    source: row.smallLinkImage ? row.link.image || "" : ""
+                                    sourceSize: Qt.size(112, 112)
+                                    fillMode: Image.PreserveAspectCrop
                                     asynchronous: true
                                 }
+                            }
+
+                            Column {
+                                id: cardText
+                                x: smallImage.visible ? smallImage.x + smallImage.width + 12 : 12
+                                width: parent.width - x - 12
+                                topPadding: 9
+                                bottomPadding: 10
+                                spacing: 3
+
                                 Text {
-                                    width: parent.width - (siteIcon.visible ? 20 : 0)
-                                    text: row.hasLink ? (row.link.site || row.link.url) : ""
+                                    width: parent.width
+                                    text: row.hasLink ? (row.link.title || row.link.url) : ""
+                                    wrapMode: Text.Wrap
+                                    maximumLineCount: 2
                                     elide: Text.ElideRight
                                     textFormat: Text.PlainText
-                                    color: theme.muted
+                                    color: theme.fg
                                     font.family: theme.font
-                                    font.pixelSize: 12
+                                    font.pixelSize: 14
+                                    font.weight: Font.DemiBold
+                                }
+
+                                Row {
+                                    spacing: 6
+                                    width: parent.width
+                                    Image {
+                                        id: siteIcon
+                                        visible: row.hasLink && !!row.link.icon
+                                        width: 14; height: 14
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        source: row.hasLink ? row.link.icon || "" : ""
+                                        sourceSize: Qt.size(28, 28)
+                                        fillMode: Image.PreserveAspectFit
+                                        asynchronous: true
+                                    }
+                                    Text {
+                                        width: parent.width - (siteIcon.visible ? 20 : 0)
+                                        text: row.hasLink ? (row.link.site || row.link.url) : ""
+                                        elide: Text.ElideRight
+                                        textFormat: Text.PlainText
+                                        color: theme.muted
+                                        font.family: theme.font
+                                        font.pixelSize: 12
+                                    }
                                 }
                             }
                         }

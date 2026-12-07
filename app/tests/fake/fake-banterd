@@ -96,6 +96,33 @@ TRAIL_ICON_SVG = (
     '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="64" height="64">'
     '<rect width="32" height="32" fill="#3f5e45"/><path d="M5 24 L13 12 L18 19 L22 14 L28 24Z" fill="#e9dcc4"/></svg>').encode()
 
+# WhatsApp's own small previews: a 72 px centre crop of a photo or video, a document's first
+# page, a link's image.
+TRAM_THUMB_SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 72 72" width="72" height="72">'
+    '<rect width="72" height="72" fill="#f2c94c"/><rect y="44" width="72" height="28" fill="#8a8f98"/>'
+    '<rect x="14" y="22" width="44" height="30" fill="#f6d55c" stroke="#3b3b3b" stroke-width="2"/>'
+    '<rect x="19" y="27" width="10" height="9" fill="#cfe3f0"/><rect x="33" y="27" width="10" height="9" fill="#cfe3f0"/>'
+    '<rect x="47" y="27" width="7" height="9" fill="#cfe3f0"/><path d="M36 22 L36 6" stroke="#3b3b3b" stroke-width="2"/></svg>').encode()
+
+RIVER_THUMB_SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 72 72" width="72" height="72">'
+    '<rect width="72" height="72" fill="#f5b087"/><circle cx="50" cy="24" r="9" fill="#fde7b0"/>'
+    '<path d="M0 46 Q18 40 36 46 T72 46 L72 72 L0 72Z" fill="#4f7ca8"/><path d="M0 44 L20 38 L30 42 L46 34 L72 40 L72 46 L0 46Z" fill="#7b5a49"/></svg>').encode()
+
+PAGE_THUMB_SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 56 72" width="56" height="72">'
+    '<rect width="56" height="72" fill="#ffffff"/><rect x="6" y="7" width="30" height="5" fill="#222222"/>'
+    '<rect x="6" y="17" width="44" height="2" fill="#9a9a9a"/><rect x="6" y="22" width="40" height="2" fill="#9a9a9a"/>'
+    '<rect x="6" y="27" width="44" height="2" fill="#9a9a9a"/><rect x="6" y="35" width="44" height="18" fill="#cfe0ec"/>'
+    '<rect x="6" y="58" width="36" height="2" fill="#9a9a9a"/><rect x="6" y="63" width="42" height="2" fill="#9a9a9a"/></svg>').encode()
+
+FERRY_LINK_SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 72 72" width="72" height="72">'
+    '<rect width="72" height="72" fill="#1d5f8a"/><path d="M10 44 L62 44 L54 54 L18 54Z" fill="#f4f1ec"/>'
+    '<rect x="24" y="32" width="24" height="12" fill="#f4f1ec"/><rect x="34" y="22" width="5" height="10" fill="#e0563b"/>'
+    '<path d="M0 58 Q12 54 24 58 T48 58 T72 58 L72 72 L0 72Z" fill="#164a6b"/></svg>').encode()
+
 
 def iso(t):
     return t.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
@@ -240,6 +267,8 @@ class Fake:
             blob = self.s["blobs"].get(params.get("guid"))
             if blob is None:
                 raise Err("not_found", "no such attachment")
+            if blob.get("preview_only") and params.get("variant") != "thumb":
+                raise Err("not_found", "attachment isn't downloaded to the Mac")
             if params.get("variant") == "original" and "original" in blob:
                 data = base64.b64decode(blob["original"])
             else:
@@ -676,8 +705,31 @@ def seed(now):
     booked = msg(lisbon, at(13, 40), False, "flights are booked! 🇵🇹", "ines")
     booked["reactions"] = [{"kind": "emoji", "emoji": "🎉", "part": 0, "from_me": True, "sender": None, "at": iso(at(13, 41))},
                            {"kind": "emoji", "emoji": "🎉", "part": 0, "from_me": False, "sender": person("rui"), "at": iso(at(13, 42))}]
+    # Photos and videos WhatsApp hasn't downloaded: its small square previews stand in.
+    s["blobs"]["whatsapp:att:tram"] = {"mime": "image/svg+xml", "data": base64.b64encode(TRAM_THUMB_SVG).decode(), "preview_only": True}
+    msg(lisbon, at(13, 44), False, None, "ines",
+        parts=[attachment("whatsapp:att:tram", "WhatsApp Image.jpg", "image/jpeg", 182330, 1600, 1200, available=False, thumb=True)])
+    s["blobs"]["whatsapp:att:river"] = {"mime": "image/svg+xml", "data": base64.b64encode(RIVER_THUMB_SVG).decode(), "preview_only": True}
+    msg(lisbon, at(13, 45), False, None, "rui",
+        parts=[attachment("whatsapp:att:river", "WhatsApp Video.mp4", "video/mp4", 5120330, 480, 848, available=False, thumb=True, duration=12)])
     tomas = "whatsapp:14155550166@s.whatsapp.net"
     chat(tomas, "Tomás Reis", ["tomas"], service="WhatsApp", unread=2)
+    # A link WhatsApp made a preview for (its image is small), a bare link it didn't, a document
+    # with WhatsApp's picture of its first page, and one the Mac doesn't have.
+    s["blobs"]["whatsapp:att:ferry-link"] = {"mime": "image/svg+xml", "data": base64.b64encode(FERRY_LINK_SVG).decode(), "preview_only": True}
+    msg(tomas, at(11, 40), False, "https://ferries.example.pt/cacilhas",
+        link_preview={"url": "https://ferries.example.pt/cacilhas", "title": "Cais do Sodré to Cacilhas: timetable",
+                      "site": "ferries.example.pt", "summary": "Every 20 minutes until midnight",
+                      "image": "whatsapp:att:ferry-link", "icon": None})
+    msg(tomas, at(11, 44), True, "https://example.pt/menu.pdf",
+        link_preview={"url": "https://example.pt/menu.pdf", "title": None, "site": "example.pt", "summary": None,
+                      "image": None, "icon": None})
+    s["blobs"]["whatsapp:att:itinerary"] = {"mime": "image/svg+xml", "data": base64.b64encode(PAGE_THUMB_SVG).decode(),
+                                            "original": base64.b64encode(b"%PDF-1.3 made-up itinerary").decode()}
+    msg(tomas, at(11, 46), True, None,
+        parts=[attachment("whatsapp:att:itinerary", "Lisbon itinerary.pdf", "application/pdf", 239160, None, None, thumb=True)])
+    msg(tomas, at(11, 47), False, None,
+        parts=[attachment("whatsapp:att:tickets", "Ferry tickets.pdf", "application/pdf", 48213, None, None, available=False, thumb=False)])
     msg(tomas, at(12, 1), False, "did you see the ferry times?")
     msg(tomas, at(12, 5), False, None,
         parts=[attachment("whatsapp:att:voice-1", "WhatsApp Audio.ogg", "audio/ogg; codecs=opus", 61000, 0, 0, is_voice=True, duration=38)])

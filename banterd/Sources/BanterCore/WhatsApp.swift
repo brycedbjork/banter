@@ -318,7 +318,7 @@ public final class WhatsAppStore {
                \(mcol("ZGROUPEVENTTYPE")) AS ge, m.ZMESSAGESTATUS AS status, m.ZMESSAGEDATE AS date, m.ZTEXT AS text,
                m.ZFROMJID AS fromjid, m.ZSORT AS sort, gm.ZMEMBERJID AS member, s.ZCONTACTJID AS chatjid, s.ZSESSIONTYPE AS stype, s.Z_PK AS session,
                i.Z_PK AS media, \(icol("ZMEDIALOCALPATH")) AS mpath, \(icol("ZXMPPTHUMBPATH")) AS tpath, \(icol("ZTHUMBNAILLOCALPATH")) AS tpath2,
-               \(icol("ZTITLE")) AS title, \(icol("ZVCARDSTRING")) AS vcard, \(icol("ZVCARDNAME")) AS vname, \(icol("ZFILESIZE")) AS size,
+               \(icol("ZTITLE")) AS title, \(icol("ZMEDIAURL")) AS murl, \(icol("ZVCARDSTRING")) AS vcard, \(icol("ZVCARDNAME")) AS vname, \(icol("ZFILESIZE")) AS size,
                \(icol("ZMOVIEDURATION")) AS duration, \(icol("ZLATITUDE")) AS lat, \(icol("ZLONGITUDE")) AS lon, \(icol("ZMETADATA")) AS meta,
                inf.ZRECEIPTINFO AS receipt
         FROM ZWAMESSAGE m JOIN ZWACHATSESSION s ON s.Z_PK = m.ZCHATSESSION
@@ -409,13 +409,21 @@ public final class WhatsAppStore {
         }
     }
 
+    /// WhatsApp's own small preview of a photo, video, document or link: a JPEG of about 72 px,
+    /// a centre crop of the original (a document's: its first page).
+    func previewPath(_ r: Row) -> String? { resolve(r.string("tpath2")) ?? resolve(r.string("tpath")) }
+
+    static let visualTypes: Set<Int64> = [1, 2, 11, 15, 23, 43]
+
     func attachmentJSON(_ r: Row, type: Int64) -> JSON {
         let stanza = r.string("stanza") ?? ""
         let mime = mime(r, type: type)
-        let isVisual = [1, 2, 11, 15, 23, 43].contains(type)
-        let w = Self.double(r, "lat").map { Int64($0) } ?? 0
-        let h = Self.double(r, "lon").map { Int64($0) } ?? 0
+        let isVisual = Self.visualTypes.contains(type)
+        // ZLATITUDE is the height and ZLONGITUDE the width (checked against downloaded originals).
+        let w = Self.double(r, "lon").map { Int64($0) } ?? 0
+        let h = Self.double(r, "lat").map { Int64($0) } ?? 0
         let dur = Self.double(r, "duration") ?? 0
+        let local = resolve(r.string("mpath")) != nil
         return .object([
             ("guid", .string(WhatsAppID.attachment(stanza))),
             ("name", .string(attachmentName(r, type: type, mime: mime))),
@@ -427,8 +435,38 @@ public final class WhatsAppStore {
             ("duration", dur > 0 ? .double(dur) : .null),
             ("is_sticker", .bool(type == 15)),
             ("is_voice", .bool(type == 3 && mime.hasPrefix("audio/ogg"))),
-            ("available", .bool(resolve(r.string("mpath")) != nil)),
+            ("available", .bool(local)),
+            // attachment.get thumb answers: from the original, or WhatsApp's own preview.
+            ("thumb", .bool((isVisual && local) || previewPath(r) != nil)),
         ])
+    }
+
+    static func site(_ url: String) -> String? {
+        guard let host = URL(string: url)?.host, !host.isEmpty else { return nil }
+        return host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
+    }
+
+    /// A link's preview. A link message (type 7) carries what WhatsApp fetched: its title, its
+    /// description (field 3 of the media item's metadata, field 1 being the URL) and sometimes a
+    /// preview image, served as the message's attachment. A text message with a link that
+    /// WhatsApp made no preview for still gets a card, with the link's site and no title.
+    func linkPreview(_ r: Row, type: Int64, text: String?) -> JSON {
+        var url = text.flatMap(Self.firstURL)
+        var summary: String?
+        var title: String?
+        var image: JSON = .null
+        if type == 7 {
+            let meta = r.data("meta").flatMap(Proto.fields)
+            if url == nil {
+                url = r.string("murl").flatMap { $0.hasPrefix("http") ? $0 : nil } ?? meta.flatMap { Proto.string(Proto.first($0, 1)) }
+            }
+            title = r.string("title")?.trimmingCharacters(in: .whitespacesAndNewlines)
+            summary = meta.flatMap { Proto.string(Proto.first($0, 3)) }?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if previewPath(r) != nil { image = .string(WhatsAppID.attachment(r.string("stanza") ?? "")) }
+        }
+        guard let url, url.hasPrefix("http") else { return .null }
+        return .object([("url", .string(url)), ("title", .str(title.flatMap { $0.isEmpty ? nil : $0 })), ("site", .str(Self.site(url))),
+                        ("summary", .str(summary.flatMap { $0.isEmpty ? nil : $0 })), ("image", image), ("icon", .null)])
     }
 
     /// Reactions WhatsApp keeps in the message's receipt info (field 7): who, which emoji, when.
@@ -524,11 +562,7 @@ public final class WhatsAppStore {
             if let c = caption { parts.append(textPart(1, c)) }
         default:
             if let t = text { parts.append(textPart(0, t)) }
-            if type == 7, let t = text, let url = Self.firstURL(t) {
-                let host = URL(string: url)?.host
-                linkPreview = .object([("url", .string(url)), ("title", .str(r.string("title").flatMap { $0.isEmpty ? nil : $0 })),
-                                       ("site", .str(host)), ("summary", .null), ("image", .null), ("icon", .null)])
-            }
+            if type == 0 || type == 7 { linkPreview = self.linkPreview(r, type: type, text: text) }
         }
         var sender: JSON = .null
         if !fromMe {
@@ -720,26 +754,32 @@ public final class WhatsAppStore {
     public func attachmentFile(guid: String, variant: String) throws -> ServedFile {
         guard let s = WhatsAppID.stanza(attachment: guid),
               let r = try db.query(messageSelect + " WHERE m.ZSTANZAID = ?", [.text(s)]).first,
-              let type = r.int("type"), Self.mediaTypes.contains(type) else {
+              let type = r.int("type"), Self.mediaTypes.contains(type) || type == 7 else {
             throw BanterError.notFound("no attachment \(guid)")
         }
         let mime = mime(r, type: type)
-        if let source = resolve(r.string("mpath")) {
+        // A link message's attachment is its preview image alone.
+        let source = type == 7 ? nil : resolve(r.string("mpath"))
+        var failure: MediaError?
+        if let source, variant != "thumb" || Self.visualTypes.contains(type) {
             do {
                 return try variants.file(guid: guid, source: source, mime: mime, variant: variant)
             } catch let e as MediaError {
-                switch e {
-                case .unreadable: throw BanterError("not_found", "attachment \(guid): \(e)")
-                case .unsupported: throw BanterError("bad_request", "attachment \(guid): \(e)")
-                }
+                failure = e
             }
         }
-        // Not downloaded on the Mac: WhatsApp's own small preview stands in for thumb.
-        if variant == "thumb", let t = resolve(r.string("tpath2")) ?? resolve(r.string("tpath")),
-           let h = variants.sha256(of: t) {
+        // WhatsApp's own small preview is the thumb of a document or link, and of a photo or video
+        // that isn't downloaded on the Mac (or that banterd can't read).
+        if variant == "thumb", let t = previewPath(r), let h = variants.sha256(of: t) {
             let size = ((try? FileManager.default.attributesOfItem(atPath: t))?[.size] as? NSNumber)?.int64Value ?? 0
             return ServedFile(path: t, size: size, sha256: h, mime: "image/jpeg")
         }
+        switch failure {
+        case .unreadable?: throw BanterError("not_found", "attachment \(guid): \(failure!)")
+        case .unsupported?: throw BanterError("bad_request", "attachment \(guid): \(failure!)")
+        case nil: break
+        }
+        if source != nil || type == 7 { throw BanterError("not_found", "attachment \(guid) has no preview") }
         throw BanterError("not_found", "attachment \(guid) isn't downloaded to the Mac")
     }
 

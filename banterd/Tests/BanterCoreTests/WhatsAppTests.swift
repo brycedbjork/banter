@@ -78,7 +78,7 @@ final class WAFixture {
               ZMESSAGETYPE INTEGER, ZGROUPEVENTTYPE INTEGER, ZSORT INTEGER, ZCHATSESSION INTEGER, ZGROUPMEMBER INTEGER, ZMEDIAITEM INTEGER,
               ZMESSAGEINFO INTEGER, ZMESSAGEDATE TIMESTAMP, ZFROMJID VARCHAR, ZTOJID VARCHAR, ZSTANZAID VARCHAR, ZTEXT VARCHAR, ZPUSHNAME VARCHAR);
             CREATE TABLE ZWAMEDIAITEM (Z_PK INTEGER PRIMARY KEY, Z_ENT INTEGER, Z_OPT INTEGER DEFAULT 1, ZFILESIZE INTEGER, ZMOVIEDURATION INTEGER,
-              ZMESSAGE INTEGER, ZLATITUDE FLOAT, ZLONGITUDE FLOAT, ZMEDIALOCALPATH VARCHAR, ZTHUMBNAILLOCALPATH VARCHAR, ZTITLE VARCHAR,
+              ZMESSAGE INTEGER, ZLATITUDE FLOAT, ZLONGITUDE FLOAT, ZMEDIALOCALPATH VARCHAR, ZMEDIAURL VARCHAR, ZTHUMBNAILLOCALPATH VARCHAR, ZTITLE VARCHAR,
               ZVCARDNAME VARCHAR, ZVCARDSTRING VARCHAR, ZXMPPTHUMBPATH VARCHAR, ZMETADATA BLOB);
             CREATE TABLE ZWAGROUPMEMBER (Z_PK INTEGER PRIMARY KEY, Z_ENT INTEGER, Z_OPT INTEGER DEFAULT 1, ZISACTIVE INTEGER DEFAULT 1,
               ZCHATSESSION INTEGER, ZCONTACTNAME VARCHAR, ZFIRSTNAME VARCHAR, ZMEMBERJID VARCHAR);
@@ -146,6 +146,9 @@ final class WAFixture {
         var title: String?
         var thumb: Data?
         var meta: Data?
+        /// The original, downloaded on the Mac, with its file extension.
+        var local: (Data, String)?
+        var url: String?
     }
 
     /// Adds a message and returns (Z_PK, stanza id). The chat's last message date follows it.
@@ -167,11 +170,19 @@ final class WAFixture {
                 thumbPath = "Media/120363000000000001@g.us/a/b/\(stanza).thumb"
                 try t.write(to: URL(fileURLWithPath: root + "/Message/" + thumbPath!))
             }
+            var localPath: String?
+            if let (data, ext) = media.local {
+                localPath = "Media/120363000000000001@g.us/a/b/\(stanza).\(ext)"
+                try data.write(to: URL(fileURLWithPath: root + "/Message/" + localPath!))
+            }
+            // WhatsApp keeps the height in ZLATITUDE and the width in ZLONGITUDE.
             _ = try db.query("""
-                INSERT INTO ZWAMEDIAITEM (ZMESSAGE, ZFILESIZE, ZLATITUDE, ZLONGITUDE, ZTITLE, ZVCARDSTRING, ZXMPPTHUMBPATH, ZMETADATA)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """, [.int(pk), .int(media.size), .double(media.width), .double(media.height), media.title.map { .text($0) } ?? .null,
-                      .text(media.mime), thumbPath.map { .text($0) } ?? .null, media.meta.map { .blob($0) } ?? .null])
+                INSERT INTO ZWAMEDIAITEM (ZMESSAGE, ZFILESIZE, ZLATITUDE, ZLONGITUDE, ZTITLE, ZVCARDSTRING, ZXMPPTHUMBPATH, ZMETADATA,
+                  ZMEDIALOCALPATH, ZMEDIAURL)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """, [.int(pk), .int(media.size), .double(media.height), .double(media.width), media.title.map { .text($0) } ?? .null,
+                      .text(media.mime), thumbPath.map { .text($0) } ?? .null, media.meta.map { .blob($0) } ?? .null,
+                      localPath.map { .text($0) } ?? .null, media.url.map { .text($0) } ?? .null])
             let mid = try db.scalarInt("SELECT last_insert_rowid()")!
             _ = try db.query("UPDATE ZWAMESSAGE SET ZMEDIAITEM = ? WHERE Z_PK = ?", [.int(mid), .int(pk)])
         }
@@ -291,6 +302,8 @@ final class WhatsAppTests: XCTestCase {
         XCTAssertEqual(photo["parts"]?[0]?["attachment"]?["mime"]?.string, "image/jpeg")
         XCTAssertEqual(photo["parts"]?[0]?["attachment"]?["available"]?.bool, false)
         XCTAssertEqual(photo["parts"]?[0]?["attachment"]?["width"]?.int, 1600)
+        XCTAssertEqual(photo["parts"]?[0]?["attachment"]?["height"]?.int, 1200)
+        XCTAssertEqual(photo["parts"]?[0]?["attachment"]?["thumb"]?.bool, true, "WhatsApp's preview stands in")
         XCTAssertEqual(photo["parts"]?[1]?["text"]?.string, "view from the hill")
         XCTAssertEqual(page[4]["kind"]?.string, "unsent_notice")
         XCTAssertEqual(page[5]["group_event"]?["text"]?.string, "~Evie joined")
@@ -312,6 +325,87 @@ final class WhatsAppTests: XCTestCase {
         // Search: text and captions, accent- and case-insensitive.
         XCTAssertEqual(try s.searchDated(query: "FLIGHTS", chat: nil, limit: 10).count, 1)
         XCTAssertEqual(try s.searchDated(query: "hill", chat: "whatsapp:120363000000000001@g.us", limit: 10).count, 1)
+    }
+
+    func testLinksDocumentsAndPreviews() throws {
+        let f = try Fixture()
+        try f.standardCast()
+        let wa = try WAFixture(f)
+        let c = try wa.cast()
+        let t0 = Date().addingTimeInterval(-3600)
+        let url = "https://example.com/trail-guide"
+        // A link WhatsApp made a preview for: URL (1), description (3); its image is the thumb.
+        let link = try wa.message(c.adaSession, .init(text: url, type: 7, date: t0,
+                                                      media: .init(mime: "", title: "Trail guide", thumb: Fixture.fakeJPEG("wa-link"),
+                                                                   meta: PB.str(1, url) + PB.str(3, "Every loop around the lake"), url: url)))
+        try wa.message(c.adaSession, .init(text: "see https://www.example.org/plan.pdf.", type: 7, date: t0.addingTimeInterval(10),
+                                           media: .init(mime: "", title: "", meta: PB.str(1, "https://www.example.org/plan.pdf"))))
+        // A bare link WhatsApp sent without a preview.
+        try wa.message(c.adaSession, .init(text: "https://example.net/menu", fromMe: true, status: 6, date: t0.addingTimeInterval(20),
+                                           media: .init(mime: "", meta: Data([0xA2, 0x04, 0x00]))))
+        try wa.message(c.adaSession, .init(text: "no link here", date: t0.addingTimeInterval(25)))
+        // A document on the Mac with its first page as WhatsApp's preview, and one without either.
+        let doc = try wa.message(c.adaSession, .init(text: "Itinerary.pdf", fromMe: true, type: 8, status: 6, date: t0.addingTimeInterval(30),
+                                                     media: .init(mime: "application/pdf", size: 4321, width: 0, height: 0,
+                                                                  thumb: Fixture.fakeJPEG("wa-page"), local: (Data("%PDF-1.3 synthetic".utf8), "pdf"))))
+        let bare = try wa.message(c.adaSession, .init(text: "Notes.txt", type: 8, date: t0.addingTimeInterval(40),
+                                                      media: .init(mime: "text/plain", size: 27, width: 0, height: 0)))
+        // A portrait video known only by its preview, and a photo downloaded on the Mac.
+        try wa.message(c.adaSession, .init(type: 2, date: t0.addingTimeInterval(50),
+                                           media: .init(mime: "video/mp4", width: 480, height: 848, thumb: Fixture.fakeJPEG("wa-video"))))
+        let photo = try wa.message(c.adaSession, .init(type: 1, date: t0.addingTimeInterval(60),
+                                                       media: .init(local: (Fixture.fakeJPEG("wa-photo"), "jpg"))))
+        let s = try wa.store(f)
+        let (page, _) = try s.messagesPage(chat: "whatsapp:14155550101@s.whatsapp.net", beforeRowID: nil, limit: 50)
+        XCTAssertEqual(page.count, 8)
+
+        let lp = try XCTUnwrap(page[0]["link_preview"])
+        XCTAssertEqual(lp["url"]?.string, url)
+        XCTAssertEqual(lp["title"]?.string, "Trail guide")
+        XCTAssertEqual(lp["site"]?.string, "example.com")
+        XCTAssertEqual(lp["summary"]?.string, "Every loop around the lake")
+        XCTAssertEqual(lp["image"]?.string, "whatsapp:att:" + link.stanza)
+        XCTAssertEqual(page[0]["parts"]?.array?.count, 1, "the preview's image is no part of its own")
+        let linkImage = try s.attachmentFile(guid: "whatsapp:att:" + link.stanza, variant: "thumb")
+        XCTAssertEqual(FileManager.default.contents(atPath: linkImage.path), Fixture.fakeJPEG("wa-link"))
+
+        XCTAssertEqual(page[1]["link_preview"]?["url"]?.string, "https://www.example.org/plan.pdf", "trailing punctuation isn't the link's")
+        XCTAssertEqual(page[1]["link_preview"]?["site"]?.string, "example.org")
+        XCTAssertEqual(page[1]["link_preview"]?["title"], .null)
+        XCTAssertEqual(page[1]["link_preview"]?["image"], .null)
+
+        XCTAssertEqual(page[2]["link_preview"]?["url"]?.string, "https://example.net/menu", "a bare link still gets a card")
+        XCTAssertEqual(page[2]["link_preview"]?["site"]?.string, "example.net")
+        XCTAssertEqual(page[2]["link_preview"]?["title"], .null)
+        XCTAssertEqual(page[3]["link_preview"], .null)
+
+        let d = try XCTUnwrap(page[4]["parts"]?[0]?["attachment"])
+        XCTAssertEqual(d["name"]?.string, "Itinerary.pdf")
+        XCTAssertEqual(d["mime"]?.string, "application/pdf")
+        XCTAssertEqual(d["available"]?.bool, true)
+        XCTAssertEqual(d["thumb"]?.bool, true)
+        XCTAssertEqual(d["width"], .null)
+        let dguid = "whatsapp:att:" + doc.stanza
+        XCTAssertEqual(FileManager.default.contents(atPath: try s.attachmentFile(guid: dguid, variant: "thumb").path), Fixture.fakeJPEG("wa-page"),
+                       "a document's thumb is WhatsApp's picture of its first page")
+        XCTAssertEqual(FileManager.default.contents(atPath: try s.attachmentFile(guid: dguid, variant: "original").path), Data("%PDF-1.3 synthetic".utf8))
+
+        let n = try XCTUnwrap(page[5]["parts"]?[0]?["attachment"])
+        XCTAssertEqual(n["thumb"]?.bool, false)
+        XCTAssertEqual(n["available"]?.bool, false)
+        XCTAssertThrowsError(try s.attachmentFile(guid: "whatsapp:att:" + bare.stanza, variant: "thumb"))
+
+        let v = try XCTUnwrap(page[6]["parts"]?[0]?["attachment"])
+        XCTAssertEqual(v["width"]?.int, 480)
+        XCTAssertEqual(v["height"]?.int, 848, "portrait: ZLATITUDE is the height")
+        XCTAssertEqual(v["thumb"]?.bool, true)
+        XCTAssertEqual(v["available"]?.bool, false)
+
+        let p = try XCTUnwrap(page[7]["parts"]?[0]?["attachment"])
+        XCTAssertEqual(p["available"]?.bool, true)
+        XCTAssertEqual(p["thumb"]?.bool, true)
+        let original = try s.attachmentFile(guid: "whatsapp:att:" + photo.stanza, variant: "original")
+        XCTAssertEqual(FileManager.default.contents(atPath: original.path), Fixture.fakeJPEG("wa-photo"))
     }
 
     func testSelfChatAndPictures() throws {

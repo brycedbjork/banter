@@ -1187,7 +1187,78 @@ private slots:
         const QVariantMap pdf = attachmentNamed("ridge-permit.pdf");
         QVERIFY(!pdf.value("image").toBool());
         QCOMPARE(pdf.value("label").toString(), QString("ridge-permit.pdf"));
-        QVERIFY(pdf.value("caption").toString().contains("KB"));
+        QCOMPARE(pdf.value("caption").toString(), QString());
+        QCOMPARE(pdf.value("detail").toString(), QString("PDF · 242 KB"));
+        QCOMPARE(pdf.value("kindMark").toString(), QString("PDF"));
+        QVERIFY(!pdf.value("pagePreview").toBool());
+    }
+
+    void whatsAppPreviewsDocumentsAndLinks() {
+        FakeMac mac;
+        Backend backend(mac.config());
+        backend.notifier()->setEnabled(false);
+        backend.start();
+        QVERIFY(waitLive(backend));
+        auto attachment = [&](const QString &guid) {
+            for (int i = 0; i < backend.threadModel()->rowCount(); ++i)
+                for (const QVariant &a : backend.threadModel()->get(i).value("attachments").toList())
+                    if (a.toMap().value("guid") == guid)
+                        return a.toMap();
+            return QVariantMap();
+        };
+        auto linkRow = [&](const QString &url) {
+            for (int i = 0; i < backend.threadModel()->rowCount(); ++i) {
+                const QVariantMap row = backend.threadModel()->get(i);
+                if (row.value("link").toMap().value("url") == url)
+                    return row;
+            }
+            return QVariantMap();
+        };
+
+        // A photo and a video WhatsApp hasn't downloaded: its small previews stand in, at their
+        // own shape, with no Download on the Mac (banterd can't do that for WhatsApp).
+        backend.openChat("whatsapp:120363000000000001@g.us");
+        QTRY_VERIFY_WITH_TIMEOUT(!attachment("whatsapp:att:tram").isEmpty(), 10000);
+        QVariantMap photo = attachment("whatsapp:att:tram");
+        QVERIFY(photo.value("image").toBool());
+        QVERIFY(photo.value("standIn").toBool());
+        QVERIFY(!photo.value("downloadable").toBool());
+        QCOMPARE(photo.value("aspect").toDouble(), 0.75);
+        QCOMPARE(photo.value("caption").toString(), QString("Not downloaded on the Mac yet"));
+        QTRY_VERIFY_WITH_TIMEOUT(!attachment("whatsapp:att:tram").value("thumb").toString().isEmpty(), 10000);
+        const QVariantMap video = attachment("whatsapp:att:river");
+        QVERIFY(video.value("video").toBool());
+        QVERIFY(video.value("standIn").toBool());
+        QVERIFY(video.value("aspect").toDouble() > 1.7);
+
+        // Documents: a card with WhatsApp's picture of the first page; one not on the Mac has
+        // its kind instead, and no Download.
+        backend.openChat("whatsapp:14155550166@s.whatsapp.net");
+        QTRY_VERIFY_WITH_TIMEOUT(!attachment("whatsapp:att:itinerary").isEmpty(), 10000);
+        const QVariantMap doc = attachment("whatsapp:att:itinerary");
+        QVERIFY(!doc.value("image").toBool());
+        QVERIFY(doc.value("pagePreview").toBool());
+        QCOMPARE(doc.value("detail").toString(), QString("PDF · 234 KB"));
+        QCOMPARE(doc.value("caption").toString(), QString());
+        QTRY_VERIFY_WITH_TIMEOUT(!attachment("whatsapp:att:itinerary").value("thumb").toString().isEmpty(), 10000);
+        const QVariantMap tickets = attachment("whatsapp:att:tickets");
+        QVERIFY(!tickets.value("pagePreview").toBool());
+        QVERIFY(!tickets.value("downloadable").toBool());
+        QCOMPARE(tickets.value("caption").toString(), QString("Not downloaded on the Mac yet"));
+
+        // Links: WhatsApp's preview with its image; a bare link still a card, its text folded in.
+        QVariantMap ferry = linkRow("https://ferries.example.pt/cacilhas");
+        QCOMPARE(ferry.value("link").toMap().value("title").toString(), QString("Cais do Sodré to Cacilhas: timetable"));
+        QVERIFY(ferry.value("link").toMap().value("hasImage").toBool());
+        QCOMPARE(ferry.value("text").toString(), QString());
+        QTRY_VERIFY_WITH_TIMEOUT(!linkRow("https://ferries.example.pt/cacilhas").value("link").toMap().value("image").toString().isEmpty(), 10000);
+        const QVariantMap menu = linkRow("https://example.pt/menu.pdf");
+        QCOMPARE(menu.value("link").toMap().value("site").toString(), QString("example.pt"));
+        QCOMPARE(menu.value("text").toString(), QString());
+        QVERIFY(backend.threadModel()->rowCount() > 0);
+        for (int i = 0; i < backend.threadModel()->rowCount(); ++i)
+            for (const QVariant &a : backend.threadModel()->get(i).value("attachments").toList())
+                QVERIFY2(a.toMap().value("guid") != "whatsapp:att:ferry-link", "a preview's image is never a file of its own");
     }
 
     void downloadsAPhotoOnTheMac() {

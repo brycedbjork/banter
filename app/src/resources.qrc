@@ -7,6 +7,7 @@
         <file alias="FirstRunPane.qml">FirstRunPane.qml</file>
         <file alias="KeyChip.qml">KeyChip.qml</file>
         <file alias="KeysOverlay.qml">KeysOverlay.qml</file>
+        <file alias="Lightbox.qml">Lightbox.qml</file>
         <file alias="MessageActions.qml">MessageActions.qml</file>
         <file alias="MessageRow.qml">MessageRow.qml</file>
         <file alias="QuickReplyWindow.qml">QuickReplyWindow.qml</file>

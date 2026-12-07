@@ -1439,6 +1439,59 @@ private slots:
         QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
     }
 
+    void photosOpenInTheLightbox() {
+        QTemporaryDir dir;
+        Translator translator(dir.path() + "/language");
+        QCoreApplication::installTranslator(&translator);
+        Theme theme(dir.path());
+        FakeMac mac;
+        Backend backend(mac.config());
+        backend.notifier()->setEnabled(false);
+        backend.store()->setMeta("setup_done", "1");
+        AppController controller(false);
+        backend.start();
+        QVERIFY(waitLive(backend));
+
+        QQmlApplicationEngine engine;
+        QStringList warnings;
+        connect(&engine, &QQmlEngine::warnings, this, [&](const QList<QQmlError> &errors) {
+            for (const auto &error : errors)
+                warnings << error.toString();
+        });
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.rootContext()->setContextProperty("app", &controller);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window);
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        window->requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(window));
+        backend.openChat("iMessage;-;maya.okafor@icloud.com");
+
+        auto *thread = item(window->contentItem(), "thread");
+        auto *box = item(window->contentItem(), "lightbox");
+        QVERIFY(thread && box);
+        QVERIFY(!box->isVisible());
+        // Once the thread has loaded, the photo opens.
+        QTRY_VERIFY_WITH_TIMEOUT([&] {
+            QMetaObject::invokeMethod(thread, "imageRequested", Q_ARG(QString, "att-cabin"));
+            return box->isVisible();
+        }(), 10000);
+        // The full-size image arrives from the Mac and loads.
+        auto *full = item(box, "lightboxImage");
+        QVERIFY(full);
+        QTRY_VERIFY_WITH_TIMEOUT(!full->property("source").toString().isEmpty(), 10000);
+        QTRY_COMPARE_WITH_TIMEOUT(full->property("status").toInt(), 1 /* Image.Ready */, 10000);
+        QCOMPARE(full->property("fillMode").toInt(), 1 /* Image.PreserveAspectFit */);
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!box->isVisible());
+        QCoreApplication::removeTranslator(&translator);
+        QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
+    }
+
 private:
     static QString Priya() { return "iMessage;-;priya"; }
 };

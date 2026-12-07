@@ -161,6 +161,19 @@ int main(int argc, char *argv[]) {
     } else if (scenario == "actions") {
         open(maya);
         pick("leaving at 6:30 tonight, I'll pick you up");
+    } else if (scenario == "thread-photo" || scenario == "lightbox") {
+        // A photo in the thread, whole; then open in the lightbox.
+        open(maya);
+        if (scenario == "lightbox") {
+            QTest::qWait(800);
+            QMetaObject::invokeMethod(thread, "imageRequested", Q_ARG(QString, "att-cabin"));
+        }
+    } else if (scenario == "longreply") {
+        // Replying to a long, many-lined message: the bar above the composer stays one line.
+        open(maya);
+        thread->setProperty("replyTo", QVariantMap{{"guid", "x"}, {"part", 0}, {"sender", "Maya"},
+            {"text", "ok so here's the plan for saturday:\n1. leave by 7 so we beat the traffic over the pass\n2. stop in truckee for chains if it's snowing\n3. groceries at the safeway in tahoe city, I'll send a list\nand someone needs to grab the second cooler"}});
+        QMetaObject::invokeMethod(thread, "focusComposer");
     } else if (scenario == "copied") {
         // c on a message: "Copied" beside it, and the pick let go.
         open(maya);

@@ -157,6 +157,8 @@ public:
     Q_INVOKABLE QVariantMap messageActions(const QString &guid) const;
     Q_INVOKABLE QString lastEditable() const;
     Q_INVOKABLE void openAttachment(const QString &guid);
+    // Fetches a photo at full size for the lightbox; attachmentViewable says where.
+    Q_INVOKABLE void viewAttachment(const QString &guid);
     Q_INVOKABLE void copyText(const QString &text);
 
     Q_INVOKABLE void search(const QString &query, bool onlyCurrentChat);
@@ -179,6 +181,7 @@ public:
     QString photoFor(const QString &contactId, const QString &chat, const QString &hash) const;
 
 signals:
+    void attachmentViewable(const QString &guid, const QString &url);
     void connectionChanged();
     void retryInChanged();
     void capabilitiesChanged();

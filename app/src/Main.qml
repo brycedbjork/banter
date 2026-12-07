@@ -24,7 +24,7 @@ ApplicationWindow {
     readonly property bool narrow: width < 760
     readonly property bool listVisible: !narrow || (backend.currentChat === "" && !backend.composing)
     readonly property bool threadVisible: !narrow || backend.currentChat !== "" || backend.composing
-    readonly property bool overlayOpen: help.visible || search.visible || quitConfirm.visible || !backend.setupDone
+    readonly property bool overlayOpen: help.visible || search.visible || lightbox.visible || quitConfirm.visible || !backend.setupDone
     property bool quitting: false
 
     onActiveChanged: backend.windowActive = active
@@ -145,6 +145,7 @@ ApplicationWindow {
                 blocked: win.overlayOpen
                 onSearchRequested: (inChat) => search.show(inChat)
                 onHelpRequested: help.visible = true
+                onImageRequested: (guid) => lightbox.open(guid)
                 onBackRequested: {
                     backend.closeChat()
                     sidebar.forceActiveFocus()
@@ -163,6 +164,14 @@ ApplicationWindow {
                     win.openChat(backend.nextChat(1)); event.accepted = true
                 }
             }
+        }
+
+        Lightbox {
+            id: lightbox
+            objectName: "lightbox"
+            anchors.fill: parent
+            z: 50
+            onClosed: thread.focusComposer()
         }
 
         KeysOverlay {

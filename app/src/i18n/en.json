@@ -13,6 +13,7 @@
     "other": "%1 min left · %n edits left"
   },
   "%1 ms": "%1 ms",
+  "%1 of %2": "%1 of %2",
   "%1 unsent a message · %2": "%1 unsent a message · %2",
   "%1 · %2": "%1 · %2",
   "%1 · %n people": {
@@ -238,6 +239,7 @@
   "no answer": "no answer",
   "no edits left": "no edits left",
   "not built": "not built",
+  "o open   ·   esc close": "o open   ·   esc close",
   "open": "open",
   "r reply": "r reply",
   "reply": "reply",

@@ -23,7 +23,7 @@ Each line is one JSON-RPC 2.0 object, UTF-8, ending in `\n`. No line may contain
 | `no_db_access` | -32002 | chat.db can't be opened: sshd lacks Full Disk Access |
 | `agent_down` | -32003 | `banterd agent` isn't running or its socket doesn't answer |
 | `unavailable` | -32004 | the capability is off right now; `error.data.reason` is one of the capability states below |
-| `refused` | -32005 | Messages' own rules forbid it (edit past 15 minutes or 5 edits, unsend past 2 minutes, editing or unsending someone else's message, edit or unsend outside iMessage), or WhatsApp's composer holds a draft (`draft_open`); `error.data.reason` says which |
+| `refused` | -32005 | Messages' own rules forbid it (edit past 15 minutes or 5 edits, unsend past 2 minutes, editing or unsending someone else's message, edit or unsend outside iMessage), or WhatsApp's composer holds a draft (`draft_open`) or the chat has none (`read_only`); `error.data.reason` says which |
 | `unconfirmed` | -32006 | the action was performed but no matching row appeared before the deadline |
 | `cursor_expired` | -32007 | `subscribe`'s cursor can't be replayed (another database, unreadable, or older than 30 days) |
 | `internal` | -32603 | a bug; `error.message` says what |
@@ -194,7 +194,7 @@ Every write carries a `client_id` (a UUID the app makes) so a retry after a drop
 
 **Sending on WhatsApp.** `send.text` to a `whatsapp:` chat goes through WhatsApp for Mac, in the background. `banterd agent` opens a one-to-one chat with WhatsApp's own `whatsapp://send?phone=` link (WhatsApp isn't brought forward). A group has no such link, so agent finds it by name in WhatsApp's chat list, paging the list down until its row shows, and presses the row. Either way it checks that WhatsApp's chat header names that chat (your own chat's ends in "(You)"; a group's is its name, and WhatsApp's Chat menu must offer Group Info), puts the text in the empty composer through Accessibility and posts Return to WhatsApp. serve answers once WhatsApp's store has a from-me row in that chat with that text. Afterwards WhatsApp's list pages back to where it was, and WhatsApp goes back to the chat it was showing (Chat › Close Chat if it showed none). Opening a chat in WhatsApp marks it read there, as it does when you open it yourself.
 
-It answers `unavailable` with `data.reason`: `not_built` for a one-to-one chat without a phone number (someone WhatsApp knows only by an anonymous id) or a group without a name; `ambiguous` for a group whose name another chat has too (the list can't tell them apart); `archived` for an archived group (agent looks only in the main list). A composer that holds a draft answers `refused` `draft_open`.
+It answers `unavailable` with `data.reason`: `not_built` for a one-to-one chat without a phone number (someone WhatsApp knows only by an anonymous id) or a group without a name; `ambiguous` for a group whose name another chat has too (the list can't tell them apart); `archived` for an archived group (agent looks only in the main list). A composer that holds a draft answers `refused` `draft_open`, and a chat WhatsApp shows without a composer (a group only admins may post in, or one you left) `refused` `read_only`.
 
 `dry_run: true` does everything up to typing (opens the chat, checks its header and that the composer is empty, then puts WhatsApp back) and answers `{ "state": "dry_run", "chat": Chat }`. Nothing is typed or sent. A dry run's `client_id` is remembered apart from a real send's.
 

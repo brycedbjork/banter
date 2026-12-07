@@ -256,7 +256,9 @@ public final class AXWhatsApp: WhatsAppDriver {
             let h = header(win)
             return isTarget(h, target) ? h : nil
         }
-        let field = try poll(3, "the message field not found") { composer(w) }
+        guard let field = try? poll(3, "the message field not found", { composer(w) }) else {
+            throw BanterError("refused", "WhatsApp shows no message field in this chat (only admins can send, or you're no longer in it)", reason: "read_only")
+        }
         guard Self.clean(value(field)).isEmpty else {
             throw BanterError("refused", "WhatsApp has a draft in this chat; banterd won't touch it", reason: "draft_open")
         }

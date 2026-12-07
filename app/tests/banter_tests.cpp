@@ -1739,6 +1739,64 @@ private slots:
         QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
     }
 
+    void videosPlayInTheLightbox() {
+        QTemporaryDir dir;
+        Translator translator(dir.path() + "/language");
+        QCoreApplication::installTranslator(&translator);
+        Theme theme(dir.path());
+        FakeMac mac;
+        Backend backend(mac.config());
+        backend.notifier()->setEnabled(false);
+        backend.store()->setMeta("setup_done", "1");
+        AppController controller(false);
+        backend.start();
+        QVERIFY(waitLive(backend));
+
+        QQmlApplicationEngine engine;
+        QStringList warnings;
+        connect(&engine, &QQmlEngine::warnings, this, [&](const QList<QQmlError> &errors) {
+            for (const auto &error : errors)
+                warnings << error.toString();
+        });
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.rootContext()->setContextProperty("app", &controller);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window);
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        window->requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(window));
+        backend.openChat("iMessage;+;climb");
+
+        auto *thread = item(window->contentItem(), "thread");
+        auto *box = item(window->contentItem(), "lightbox");
+        QVERIFY(thread && box);
+        // A video opens in the lightbox, not another app.
+        QTRY_VERIFY_WITH_TIMEOUT([&] {
+            QMetaObject::invokeMethod(thread, "imageRequested", Q_ARG(QString, "att-ridge-clip"));
+            return box->isVisible();
+        }(), 10000);
+        QVERIFY(box->property("isVideo").toBool());
+        auto *player = box->findChild<QObject *>("lightboxPlayer");
+        QVERIFY(player);
+        // The clip arrives from the Mac and plays by itself.
+        QTRY_VERIFY_WITH_TIMEOUT(!player->property("source").toUrl().isEmpty(), 10000);
+        QTRY_COMPARE_WITH_TIMEOUT(player->property("playbackState").toInt(), 1 /* PlayingState */, 10000);
+        QVERIFY(player->property("duration").toLongLong() > 0);
+        // Space pauses it rather than closing the lightbox.
+        QTest::keyClick(window, Qt::Key_Space);
+        QTRY_COMPARE(player->property("playbackState").toInt(), 2 /* PausedState */);
+        QVERIFY(box->isVisible());
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!box->isVisible());
+        QCOMPARE(player->property("playbackState").toInt(), 0 /* StoppedState */);
+        QCoreApplication::removeTranslator(&translator);
+        QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
+    }
+
 private:
     static QString Priya() { return "iMessage;-;priya"; }
 };

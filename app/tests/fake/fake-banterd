@@ -240,7 +240,10 @@ class Fake:
             blob = self.s["blobs"].get(params.get("guid"))
             if blob is None:
                 raise Err("not_found", "no such attachment")
-            data = base64.b64decode(blob["data"])
+            if params.get("variant") == "original" and "original" in blob:
+                data = base64.b64decode(blob["original"])
+            else:
+                data = base64.b64decode(blob["data"])
             offset = params.get("offset", 0)
             chunk = data[offset:offset + CHUNK]
             sha = hashlib.sha256(data).hexdigest()
@@ -692,6 +695,9 @@ def seed(now):
     # A video (shown alone, like a photo) and a PDF (name and size kept).
     msg("iMessage;+;climb", at(19, 38, 1), False, None, "lena",
         parts=[attachment("att-ridge-clip", "C4D0F00D-5EED-4A11-B0B0-0000000000AA.mov", "video/quicktime", 18233190, 1920, 1080, TRAIL_SVG)])
+    # The clip itself: a second of plain colour, so the lightbox has a real video to play.
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "clip.mp4"), "rb") as f:
+        s["blobs"]["att-ridge-clip"]["original"] = base64.b64encode(f.read()).decode()
     msg("iMessage;+;climb", at(19, 39, 1), False, None, "lena",
         parts=[attachment("att-permit", "ridge-permit.pdf", "application/pdf", 248113, None, None)])
     return s

@@ -67,7 +67,7 @@ o.window({ class = "^banter$", title = "^banter · quick reply$" }, { float = tr
 | `↑` / `↓` | Pick a message: `↑` from an empty message box (or `alt ↑` anytime), right-click works too; `↓` past the last one goes back to typing |
 | `1`–`6` | Tapback on the picked message |
 | `r` `c` `e` `u` | Reply, copy, edit, unsend the picked message (`↑` then `e` edits your last one) |
-| `space` | Open the picked message's attachment |
+| `space` | Open the picked message's attachment: photos and videos in banter's viewer (`←` `→` step through the chat's, `space` plays and pauses a video, `,` `.` skip 5 s, `o` opens it in the default app, `esc` closes) |
 | `d` | Download the picked message's photo or file on the Mac, when the Mac doesn't have it yet |
 | `x` | Cancel a send that hasn't gone |
 | `esc` | Back to typing; in a narrow window, back to the list |

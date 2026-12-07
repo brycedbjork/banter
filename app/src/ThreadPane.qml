@@ -180,7 +180,7 @@ Rectangle {
         } else if (action === "open") {
             if (row.attachments.length) {
                 const first = row.attachments[0]
-                if (first.image && !first.video) imageRequested(first.guid)
+                if (first.image) imageRequested(first.guid)
                 else backend.openAttachment(first.guid)
             }
         }

@@ -8,6 +8,8 @@ public final class Writes {
     let agent: AgentClient
     let clientIDs: ClientIDStore
     let openStore: () throws -> MessageStore
+    /// WhatsApp's store, opened per write (nil: this Mac has none).
+    public var openWhatsApp: () throws -> WhatsAppStore? = { nil }
     /// Scales every deadline (tests shrink it).
     public var deadlineScale: Double = 1
     var now: () -> Date = Date.init
@@ -119,6 +121,28 @@ public final class Writes {
                 if let g = r.string("guid"), let m = try s.message(guid: g) { return confirmed(m) }
             }
             return nil
+        }
+    }
+
+    // MARK: WhatsApp
+
+    /// Sends text to a WhatsApp chat through WhatsApp's window, and answers once the row is in
+    /// WhatsApp's store.
+    public func sendWhatsAppText(chat: String, text: String, clientID: String) throws -> JSON {
+        guard !text.isEmpty else { throw BanterError.bad("text is empty") }
+        return try once(clientID, method: "send.text") {
+            guard let wa = try openWhatsApp() else { throw BanterError.notFound("this Mac has no WhatsApp store") }
+            let target = try wa.sendTarget(chat: chat)
+            let since = try wa.maxPK()
+            var params = target.json.object ?? []
+            params.append(("text", .string(text)))
+            _ = try agent.call("whatsapp.send.text", .object(params), timeout: 40)
+            let deadline = now().addingTimeInterval((Self.deadlines["send.text"] ?? 15) * deadlineScale)
+            repeat {
+                if let m = try wa.sentRow(chat: chat, text: text, since: since) { return confirmed(m) }
+                Thread.sleep(forTimeInterval: 0.15)
+            } while now() < deadline
+            throw BanterError("unconfirmed", "send.text was performed but no matching row appeared in WhatsApp's store before the deadline")
         }
     }
 

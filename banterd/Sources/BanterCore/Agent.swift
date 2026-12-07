@@ -153,11 +153,14 @@ public final class AgentClient {
         return reply["result"] ?? .null
     }
 
-    public func capabilities() -> [String: String] {
+    public func capabilities() -> [String: String] { status().caps }
+
+    /// The capabilities, and the session as agent sees it (nil when agent is down).
+    public func status() -> (caps: [String: String], session: JSON?) {
         guard let r = try? call("capabilities", timeout: 3), let caps = Capability.parse(r["capabilities"]) else {
-            return Capability.all("agent_down")
+            return (Capability.all("agent_down"), nil)
         }
-        return caps
+        return (caps, r["session"])
     }
 }
 
@@ -166,6 +169,7 @@ public final class AgentClient {
 public final class AgentService {
     let sender: MessageSender
     let rich: RichActions
+    let whatsApp: WhatsAppDriver
     let session: () -> SessionState
     let requestGrants: () -> Void
     let sendQueue = DispatchQueue(label: "banterd.agent.send")
@@ -174,15 +178,16 @@ public final class AgentService {
     /// grants attach to banterd and not to the Terminal that runs `banterd grants`. Only that
     /// op prompts; nothing else the agent does ever asks.
     public init(sender: MessageSender, rich: RichActions, session: @escaping () -> SessionState,
-                requestGrants: @escaping () -> Void = {}) {
+                requestGrants: @escaping () -> Void = {}, whatsApp: WhatsAppDriver = NotBuiltWhatsApp()) {
         self.sender = sender
         self.rich = rich
+        self.whatsApp = whatsApp
         self.session = session
         self.requestGrants = requestGrants
     }
 
     public func capabilities() -> [String: String] {
-        Capability.compute(session(), richBuilt: rich.isBuilt)
+        Capability.compute(session(), richBuilt: rich.isBuilt, whatsAppBuilt: whatsApp.isBuilt)
     }
 
     func ok(_ extra: [(String, JSON)] = []) -> JSON { .object([("state", .string("performed"))] + extra) }
@@ -259,6 +264,12 @@ public final class AgentService {
         case "attachment.download":
             try require("attachment.download")
             try rich.download(try chat(), guid: try str("guid"), part: part, name: p["name"]?.string)
+            return ok()
+        case "whatsapp.send.text":
+            try require("whatsapp.send.text")
+            let phone = try str("phone"), t = try str("text")
+            let names = p["names"]?.array?.compactMap { $0.string } ?? []
+            try sendQueue.sync { try whatsApp.sendText(phone: phone, isSelf: p["self"]?.bool ?? false, names: names, text: t) }
             return ok()
         case "typing.status":
             guard capabilities()["typing.set"] == "ok", let s = rich.typingStatus() else {

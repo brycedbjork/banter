@@ -1,20 +1,24 @@
 import Foundation
 
 /// The opaque cursor: database id, highest ROWID applied, and the Mac's clock (chat.db units)
-/// at the last scan. Encoded as base64url so the app treats it as a token.
+/// at the last scan, then WhatsApp's store id and highest Z_PK applied when there is one.
+/// Encoded as base64url so the app treats it as a token.
 public struct Cursor: Equatable {
     public var dbID: String
     public var rowid: Int64
     public var macTime: Int64
+    public var waID: String = ""
+    public var waPK: Int64 = -1
 
     public var token: String {
-        let raw = "b1|\(dbID)|\(rowid)|\(macTime)"
+        var raw = "b1|\(dbID)|\(rowid)|\(macTime)"
+        if !waID.isEmpty { raw += "|\(waID)|\(waPK)" }
         return Data(raw.utf8).base64EncodedString()
             .replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
     }
 
-    public init(dbID: String, rowid: Int64, macTime: Int64) {
-        self.dbID = dbID; self.rowid = rowid; self.macTime = macTime
+    public init(dbID: String, rowid: Int64, macTime: Int64, waID: String = "", waPK: Int64 = -1) {
+        self.dbID = dbID; self.rowid = rowid; self.macTime = macTime; self.waID = waID; self.waPK = waPK
     }
 
     public init?(token: String) {
@@ -22,8 +26,12 @@ public struct Cursor: Equatable {
         while b64.count % 4 != 0 { b64 += "=" }
         guard let d = Data(base64Encoded: b64), let s = String(data: d, encoding: .utf8) else { return nil }
         let p = s.split(separator: "|", omittingEmptySubsequences: false)
-        guard p.count == 4, p[0] == "b1", let r = Int64(p[2]), let t = Int64(p[3]) else { return nil }
+        guard p.count == 4 || p.count == 6, p[0] == "b1", let r = Int64(p[2]), let t = Int64(p[3]) else { return nil }
         dbID = String(p[1]); rowid = r; macTime = t
+        if p.count == 6 {
+            guard let w = Int64(p[5]) else { return nil }
+            waID = String(p[4]); waPK = w
+        }
     }
 }
 
@@ -42,6 +50,8 @@ public enum ChangeEvent: Equatable {
 ///    are re-sent as changed, because an unsend can leave date_retracted at 0.
 public final class ChangeFeed {
     public let store: MessageStore
+    /// WhatsApp's store, when this Mac has one: its changes ride the same cursor.
+    public let whatsApp: WhatsAppFeed?
     public let dbID: String
     public private(set) var cursor: Cursor
     var fingerprints: [Int64: String] = [:]
@@ -53,11 +63,13 @@ public final class ChangeFeed {
     public static let maxCursorAgeNs: Int64 = 30 * 86_400 * 1_000_000_000
     var nowMac: () -> Int64
 
-    public init(store: MessageStore, now: @escaping () -> Int64 = { AppleTime.nowChatDB }) throws {
+    public init(store: MessageStore, whatsApp: WhatsAppStore? = nil, now: @escaping () -> Int64 = { AppleTime.nowChatDB }) throws {
         self.store = store
+        self.whatsApp = try whatsApp.map { try WhatsAppFeed(store: $0) }
         self.nowMac = now
         dbID = store.dbID()
-        cursor = Cursor(dbID: dbID, rowid: try store.maxRowID(), macTime: now())
+        cursor = Cursor(dbID: dbID, rowid: try store.maxRowID(), macTime: now(),
+                        waID: self.whatsApp?.store.dbID ?? "", waPK: self.whatsApp?.maxPK ?? -1)
         try snapshotFingerprints()
         lastDataVersion = (try? store.db.dataVersion()) ?? -1
     }
@@ -89,11 +101,12 @@ public final class ChangeFeed {
         }
     }
 
-    /// True when chat.db has been written since the last call.
+    /// True when chat.db (or WhatsApp's store) has been written since the last call.
     public func dataChanged() -> Bool {
-        guard let v = try? store.db.dataVersion() else { return false }
+        let wa = whatsApp?.dataChanged() ?? false
+        guard let v = try? store.db.dataVersion() else { return wa }
         if v != lastDataVersion { lastDataVersion = v; return true }
-        return false
+        return wa
     }
 
     /// Rows banter never shows as messages: tapbacks, Messages' bookkeeping rows (item_type 4+),
@@ -151,7 +164,8 @@ public final class ChangeFeed {
             guard let id = r.int("rowid"), let guid = r.string("guid") else { continue }
             newMax = max(newMax, id)
             if let fp = r.string("fp") { fingerprints[id] = fp }
-            let progress = Cursor(dbID: dbID, rowid: id, macTime: prev.macTime)
+            var progress = prev
+            progress.rowid = id
             let amt = r.int("amt") ?? 0
             if Reactions.isReaction(amt), let amg = r.string("amg") {
                 let target = Reactions.parseTarget(amg).guid
@@ -184,7 +198,10 @@ public final class ChangeFeed {
         for c in changedChats where seen.insert(c).inserted {
             events.append((.chatChanged(chat: c), prev))
         }
-        cursor = Cursor(dbID: dbID, rowid: newMax, macTime: max(prev.macTime, scanStart))
+        if let wa = whatsApp {
+            for e in try wa.scan() { events.append((e, prev)) }
+        }
+        cursor = Cursor(dbID: dbID, rowid: newMax, macTime: max(prev.macTime, scanStart), waID: whatsApp?.store.dbID ?? "", waPK: whatsApp?.maxPK ?? -1)
         if !events.isEmpty {
             events[events.count - 1].1 = cursor
         }
@@ -209,13 +226,25 @@ public final class ChangeFeed {
         guard from.dbID == dbID else {
             throw BanterError("cursor_expired", "cursor is for a different database")
         }
+        // A cursor from before WhatsApp (or from another WhatsApp store) can't say what the app
+        // has of it: resync once from chats.list.
+        if let wa = whatsApp, from.waID != wa.store.dbID {
+            throw BanterError("cursor_expired", "cursor predates this Mac's WhatsApp store")
+        }
         let maxRow = try store.maxRowID()
         guard from.rowid <= maxRow, nowMac() - from.macTime < Self.maxCursorAgeNs else {
             throw BanterError("cursor_expired", "cursor too old to replay")
         }
+        // WhatsApp first: rows after the cursor's, and recent older ones re-sent as changed.
+        var waEvents: [ChangeEvent] = []
+        if let wa = whatsApp {
+            waEvents = try wa.replay(fromPK: from.waPK, since: AppleTime.date(fromChatDB: from.macTime) ?? Date())
+        }
         // A normal scan from the old cursor, with fingerprints taken as of now (so for old rows
         // only date-based changes count) and every row's dates checked.
         cursor = from
+        cursor.waID = whatsApp?.store.dbID ?? ""
+        cursor.waPK = whatsApp?.maxPK ?? -1
         try snapshotFingerprints()
         let scanned = try scan(datesForAllRows: true)
         var touched = Set<String>()
@@ -234,6 +263,7 @@ public final class ChangeFeed {
                 events.append((.changed(chat: chat, guid: guid, rowid: id, what: "unsend"), from))
             }
         }
+        events.append(contentsOf: waEvents.map { ($0, from) })
         events.append(contentsOf: scanned)
         if !events.isEmpty { events[events.count - 1].1 = cursor }
         try snapshotFingerprints()

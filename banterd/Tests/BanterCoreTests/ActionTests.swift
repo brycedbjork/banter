@@ -130,7 +130,9 @@ final class ActionTests: XCTestCase {
 
     func testCapabilitiesAreHonest() {
         let ok = SessionState(onConsole: true, screenLocked: false, messagesRunning: true, accessibilityTrusted: true, automation: .granted)
-        XCTAssertEqual(Capability.compute(ok, richBuilt: true), Capability.all("ok"))
+        let all = Capability.compute(ok, richBuilt: true)
+        XCTAssertEqual(all.filter { Capability.messagesMethods.contains($0.key) }, Dictionary(uniqueKeysWithValues: Capability.messagesMethods.map { ($0, "ok") }))
+        XCTAssertEqual(all["whatsapp.send.text"], "not_built", "an agent without the WhatsApp driver says so")
         XCTAssertEqual(Capability.compute(ok, richBuilt: false)["react"], "not_built")
         XCTAssertEqual(Capability.compute(ok, richBuilt: false)["send.text"], "ok")
         var s = ok; s.screenLocked = true

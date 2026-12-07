@@ -82,6 +82,23 @@ public final class SQLiteDB {
         sqlite3_busy_timeout(db, 2000)
     }
 
+    /// Opens a database file as an immutable snapshot: SQLite reads only the main file, takes no
+    /// locks and touches no -wal or -shm. For a store whose owner isn't running.
+    public init(immutablePath path: String) throws {
+        self.path = path
+        var allowed = CharacterSet.urlPathAllowed
+        allowed.remove(charactersIn: "?#%")
+        let uri = "file:" + (path.addingPercentEncoding(withAllowedCharacters: allowed) ?? path) + "?immutable=1"
+        var db: OpaquePointer?
+        let rc = sqlite3_open_v2(uri, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX | SQLITE_OPEN_URI, nil)
+        guard rc == SQLITE_OK, let db else {
+            let msg = db.map { String(cString: sqlite3_errmsg($0)) } ?? "open failed"
+            if let db { sqlite3_close(db) }
+            throw SQLiteError(code: rc, message: msg)
+        }
+        handle = db
+    }
+
     /// Opens read-write; used only by tests to build fixture databases.
     public init(createAt path: String) throws {
         self.path = path

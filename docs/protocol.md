@@ -23,7 +23,7 @@ Each line is one JSON-RPC 2.0 object, UTF-8, ending in `\n`. No line may contain
 | `no_db_access` | -32002 | chat.db can't be opened: sshd lacks Full Disk Access |
 | `agent_down` | -32003 | `banterd agent` isn't running or its socket doesn't answer |
 | `unavailable` | -32004 | the capability is off right now; `error.data.reason` is one of the capability states below |
-| `refused` | -32005 | Messages' own rules forbid it (edit past 15 minutes or 5 edits, unsend past 2 minutes, editing or unsending someone else's message, edit or unsend outside iMessage); `error.data.reason` says which |
+| `refused` | -32005 | Messages' own rules forbid it (edit past 15 minutes or 5 edits, unsend past 2 minutes, editing or unsending someone else's message, edit or unsend outside iMessage), or WhatsApp's composer holds a draft (`draft_open`); `error.data.reason` says which |
 | `unconfirmed` | -32006 | the action was performed but no matching row appeared before the deadline |
 | `cursor_expired` | -32007 | `subscribe`'s cursor can't be replayed (another database, unreadable, or older than 30 days) |
 | `internal` | -32603 | a bug; `error.message` says what |
@@ -32,7 +32,8 @@ Each line is one JSON-RPC 2.0 object, UTF-8, ending in `\n`. No line may contain
 
 - **chat**: the chat's `guid` from chat.db (for example `iMessage;-;+14155550142` or `iMessage;+;chat123…`). Stable across reconnects.
 - **message**: its `guid`. `part` is the index of a part within a message (text and attachments are parts), starting at 0.
-- **contact_id**: AddressBook's `ZUNIQUEID` for a person, or `handle:<id>` for a handle with no contact.
+- **contact_id**: AddressBook's `ZUNIQUEID` for a person, or `handle:<id>` for a handle with no contact, or `whatsapp:<jid>` for a WhatsApp member Contacts doesn't know.
+- **WhatsApp**: chats are `whatsapp:<jid>` (`whatsapp:14155550142@s.whatsapp.net`, `whatsapp:120363…@g.us` for a group), messages `whatsapp:<stanza id>`, attachments `whatsapp:att:<stanza id>`. chat.db guids never start with `whatsapp:`, so the two never collide. A WhatsApp message's `rowid` is 1000000000 plus its order in its chat (WhatsApp's `ZSORT`, which can be negative for history synced later); it orders and pages within the chat, as chat.db's ROWID does, and means nothing across chats or stores.
 - **cursor**: an opaque string from `banterd`. The app stores the latest one it has fully applied and passes it back to `subscribe`. If `db_id` in `hello` changes (a different Mac or a rebuilt database), the app drops its local copy and resyncs.
 
 Times are ISO 8601 UTC strings (`2026-12-04T22:16:03.120Z`). chat.db stores nanoseconds since 2001-01-01; `banterd` converts.
@@ -43,7 +44,7 @@ Times are ISO 8601 UTC strings (`2026-12-04T22:16:03.120Z`). chat.db stores nano
 // Chat
 {
   "chat": "iMessage;-;maya.okafor@icloud.com",
-  "service": "iMessage",            // iMessage | SMS | RCS: what the chat is on now (below)
+  "service": "iMessage",            // iMessage | SMS | RCS | WhatsApp: what the chat is on now (below)
   "is_group": false,
   "name": "Maya Okafor",            // display name: group name, or the contact's name, or the formatted handle
   "participants": [{ "handle": "maya.okafor@icloud.com", "contact_id": "ABC…", "name": "Maya Okafor", "photo_hash": "9f2c…" }],
@@ -89,7 +90,7 @@ Times are ISO 8601 UTC strings (`2026-12-04T22:16:03.120Z`). chat.db stores nano
   "is_sticker": false, "is_voice": false, "available": true }   // available false: not downloaded to the Mac yet
 ```
 
-A chat's `service` is the service of its recent messages, not chat.db's `service_name` (which keeps whatever the chat started on, so a chat that once fell back to SMS stays "SMS" there): the service of our newest message among the chat's last 20, else of the newest message, else `service_name`. A message's own `service` is the one it went over.
+A WhatsApp chat's and message's `service` is always `WhatsApp`; the same person on Messages and on WhatsApp is two chats. Otherwise a chat's `service` is the service of its recent messages, not chat.db's `service_name` (which keeps whatever the chat started on, so a chat that once fell back to SMS stays "SMS" there): the service of our newest message among the chat's last 20, else of the newest message, else `service_name`. A message's own `service` is the one it went over.
 
 `link_preview` is the rich link Messages made for a message with a URL (`balloon_bundle_id` `com.apple.messages.URLBalloonProvider`, decoded from `payload_data`): its title, site name (or the URL's host), summary, and its image and icon as attachment guids for `attachment.get` (`thumb` works for both). `image` and `icon` are null when Messages never fetched them or the files are gone from the Mac, and the whole field is null while Messages is still fetching the preview. The `.pluginPayloadAttachment` files that carry the image and icon are not listed in `parts`.
 
@@ -97,10 +98,23 @@ Reaction rows (`associated_message_type` 2000–2007 and 3000–3007) are never 
 
 Tapbacks that reached the Mac as plain text are folded the same way. When someone reacts from a phone in a chat that isn't all iMessage (an SMS or MMS group, say), the reaction arrives as a sentence such as `Loved “see you at 6”`, `Laughed at an image` or `Removed a heart from “…”`. Messages on recent macOS turns most incoming ones into real tapback rows as they arrive. Older ones, and those it couldn't resolve, stay in chat.db as ordinary rows: `associated_message_type` 0, and nothing but the text says what they are. `banterd` parses Messages' own sentences (Loved, Liked, Disliked, Laughed at, Emphasized, Questioned, `Reacted <emoji> to`, `Removed a … from`; a quote in curly or straight quotes, possibly cut short with `…`, or "an image", "a movie", "an audio message", "an attachment", "a link"). It looks for the newest earlier message in the same chat, by date (an MMS can land after a reaction to it), whose text equals the quote (or starts with it, when the quote was cut short), or that carries that kind of attachment, among the 120 messages before it. A row that matches becomes a reaction from its sender on that message: it is left out of `messages.page`, `messages.search` and `last_message`, and its arrival sends `message.changed` with `what: "reactions"` on the target instead of `message.added`. A row with no match stays a message. Rows Messages keeps for its own bookkeeping (`item_type` 4, 5 and 6: location shares, FaceTime and similar notices) are not sent either.
 
+## WhatsApp
+
+`banterd` also reads WhatsApp for Mac's store (`~/Library/Group Containers/group.net.whatsapp.WhatsApp.shared/ChatStorage.sqlite`), strictly read-only (SQLite's read-only mode, falling back to `immutable=1`; it never writes, checkpoints or locks it), and watches it and its `-wal` like chat.db. WhatsApp's chats and messages take the same objects, with these differences:
+
+- Names come from Contacts (by phone number), else WhatsApp's own address book, else the name the group knows the member by, else the formatted number, else the person's WhatsApp push name with a `~` in front, as WhatsApp shows it. Your own chat ("Message yourself") is named with " (You)" after it.
+- `delivered` and `read` on our messages come from WhatsApp's status (delivered, read); WhatsApp keeps no time for them, so they carry the sent time. Incoming messages have `read` null.
+- `reactions` are all `kind: "emoji"` with the emoji. `reply_to` is the quoted message (`part` 0). `edits` stay empty; a deleted message is `kind: "unsent_notice"`.
+- Group joins are `group_event` `added`; other group changes are `changed`. WhatsApp's system notices (encryption, disappearing messages and the like) aren't sent.
+- `link_preview` carries the URL and WhatsApp's title, with no image.
+- Attachments: images, videos, voice notes (`is_voice`), documents, stickers (`is_sticker`) and GIFs. WhatsApp for Mac downloads originals only when someone opens them, so most are `available: false`; `attachment.get` `thumb` then answers WhatsApp's own small preview (a JPEG of about 72 px) where it has one, and `not_found` otherwise.
+
 ## Session
 
 ### `hello`
-`{ "protocol": 1, "client": "banter/0.1.0" }` → `{ "server": "banterd/0.1.0", "macos": "26.7.3", "db_id": "…", "capabilities": Capabilities, "cursor": "…" }`
+`{ "protocol": 1, "client": "banter/0.1.0" }` → `{ "server": "banterd/0.1.0", "macos": "26.7.3", "db_id": "…", "capabilities": Capabilities, "cursor": "…", "whatsapp": { "running": true | false | null, "synced": "<ISO time>" } | null }`
+
+`whatsapp` is null when the Mac has no WhatsApp store. `running` says whether WhatsApp for Mac is open (null when `banterd agent` can't say), and `synced` is when its store last changed. WhatsApp only syncs while it is open, so the app shows `synced` while `running` is false.
 
 A server whose protocol differs answers `bad_request` with `data.supported: [1]`.
 
@@ -109,22 +123,24 @@ A server whose protocol differs answers `bad_request` with `data.supported: [1]`
 
 A server that predates a method leaves it out; the app treats a missing method as `not_built`.
 
+Writes to a WhatsApp chat have capabilities of their own, `whatsapp.` and the method (`whatsapp.send.text`, `whatsapp.send.file`, `whatsapp.react`, `whatsapp.reply`, `whatsapp.edit`, `whatsapp.unsend`, `whatsapp.chat.markRead`, `whatsapp.typing.set`, `whatsapp.attachment.download`). Only `whatsapp.send.text` is built: it is `ok`, `no_grant` (no Accessibility grant), `locked`, `whatsapp_down` (WhatsApp isn't open on the Mac) or `agent_down`. The rest are `not_built`, and a write to a WhatsApp chat or message other than `send.text` answers `unavailable` with `reason: "not_built"`.
+
 Sends go through Messages' AppleScript; the other methods drive Messages' window through Accessibility. `attachment.download` clicks a bubble in Messages' transcript, so it is a rich method too. `chat.create`'s capability is for starting a chat Messages doesn't have yet (a New Message window), so it follows the rich methods; a `chat.create` that lands in an existing chat is a plain send and needs only what `send.text` needs. So the rich methods are `no_grant` without the Accessibility grant (even while the screen is locked, since unlocking alone wouldn't help), `locked` while the screen is locked or another user has the console, and `messages_down` while Messages isn't running. Sends need the Automation grant (`no_grant` without it) and report `unknown` while the screen is locked: banterd tries them, and confirms against chat.db as usual.
 
 ### `subscribe`
 `{ "cursor": "…" | null }` → `{ "cursor": "…", "replayed": 37 }`
 
-Replays every change after `cursor` as ordinary events, then streams live ones. With `null`, it starts from now: the app pages history with `chats.list` and `messages.page` instead. A cursor too old to replay answers `error.data.kind = "cursor_expired"`; the app then resyncs from `chats.list`.
+Replays every change after `cursor` as ordinary events, then streams live ones. The cursor covers WhatsApp's store too; a cursor from before this Mac had one (or from another WhatsApp store) answers `cursor_expired` once, so the app resyncs and picks up WhatsApp's chats. WhatsApp's replay sends `message.added` for every row past the cursor, and `message.changed` for messages of the last two days whose receipts, reactions or attachments changed since. With `null`, it starts from now: the app pages history with `chats.list` and `messages.page` instead. A cursor too old to replay answers `error.data.kind = "cursor_expired"`; the app then resyncs from `chats.list`.
 
 ## Reads
 
 ### `chats.list`
-`{ "limit": 50, "before": "<ISO time>" | null }` → `{ "chats": [Chat], "more": true }`, newest activity first.
+`{ "limit": 50, "before": "<ISO time>" | null }` → `{ "chats": [Chat], "more": true }`, newest activity first, Messages' and WhatsApp's chats together. Page with `before` set to the oldest `last_message.sent` you have.
 
 ### `chats.find`
 `{ "to": ["+14155550142", "maya.okafor@icloud.com"] }` → `{ "chat": Chat | null }`
 
-The chat Messages would use for these people: for one handle its 1:1 chat, for several the group with exactly them (any order), the one with the newest message if there are several. `null` when there is none. Handles are phone numbers or emails in any common spelling (`(415) 555-0142`, `+1 415 555 0142`, `tel:+14155550142`); anything else answers `bad_request` with `data.index`, the position of the first one that isn't.
+Messages only. The chat Messages would use for these people: for one handle its 1:1 chat, for several the group with exactly them (any order), the one with the newest message if there are several. `null` when there is none. Handles are phone numbers or emails in any common spelling (`(415) 555-0142`, `+1 415 555 0142`, `tel:+14155550142`); anything else answers `bad_request` with `data.index`, the position of the first one that isn't.
 
 ### `contacts.search`
 `{ "query": "maya", "limit": 10 }` → `{ "contacts": [{ "contact_id": "…", "name": "Maya Okafor", "handles": ["+14155550142", "maya.okafor@icloud.com"], "photo_hash": "…" | null }] }`
@@ -135,7 +151,7 @@ People in Contacts whose name, number or email matches, case- and accent-insensi
 `{ "chat": "…", "before_rowid": 812345 | null, "limit": 50 }` → `{ "messages": [Message], "more": true }`, oldest first within the page.
 
 ### `messages.search`
-`{ "query": "sauna", "chat": "…" | null, "limit": 50 }` → `{ "messages": [Message] }`, newest first. Matches decoded text, case- and accent-insensitive.
+`{ "query": "sauna", "chat": "…" | null, "limit": 50 }` → `{ "messages": [Message] }`, newest first, both stores. Matches decoded text (WhatsApp: text and captions), case- and accent-insensitive.
 
 ### `attachment.get`
 `{ "guid": "…", "variant": "original" | "jpeg" | "thumb", "offset": 0 }` → `{ "size": 2412331, "sha256": "…", "mime": "image/jpeg", "offset": 0, "data": "<base64, ≤256 KiB>", "done": false }`
@@ -145,7 +161,7 @@ The app calls again with the next offset until `done`. `jpeg` converts HEIC and 
 ### `contact.photo`
 `{ "contact_id": "…" | null, "chat": "…" | null, "size": "thumb" | "full", "known_hash": "…" | null }` → `{ "status": "ok", "hash": "…", "mime": "image/jpeg", "data": "<base64>" }` or `{ "status": "unchanged" }` or `{ "status": "none" }`
 
-With `chat`, returns the group photo. The app draws initials on `none`. Photos are always square and opaque: AddressBook's thumbnail, else its original cropped by its crop rect; a photo that is a circle (a shared "Name and Photo" image, a Memoji, a monogram) has the ring's colour carried out to the corners, or, for a photo, is zoomed to the square inside the circle. `hash` names the photo, not the bytes: it is the same for `thumb` and `full` and equals `photo_hash` on participants and senders, so the app can tell from a `contacts.changed` event which photos to fetch again. `thumb` is a JPEG at most 256 px on a side. When the way `banterd` draws photos changes, so do the hashes, and apps fetch them again.
+With `chat`, returns the group photo (for a WhatsApp chat, WhatsApp's own picture of the chat or person, when it has one). A `whatsapp:` contact id answers WhatsApp's picture of that person. The app draws initials on `none`. Photos are always square and opaque: AddressBook's thumbnail, else its original cropped by its crop rect; a photo that is a circle (a shared "Name and Photo" image, a Memoji, a monogram) has the ring's colour carried out to the corners, or, for a photo, is zoomed to the square inside the circle. `hash` names the photo, not the bytes: it is the same for `thumb` and `full` and equals `photo_hash` on participants and senders, so the app can tell from a `contacts.changed` event which photos to fetch again. `thumb` is a JPEG at most 256 px on a side. When the way `banterd` draws photos changes, so do the hashes, and apps fetch them again.
 
 ## Writes
 
@@ -155,7 +171,7 @@ Every write carries a `client_id` (a UUID the app makes) so a retry after a drop
 
 | method | params | waits for | deadline |
 |---|---|---|---|
-| `send.text` | `{ chat, text, client_id }` | a from-me row in that chat with that text | 15 s |
+| `send.text` | `{ chat, text, client_id }` | a from-me row in that chat with that text (WhatsApp too, below) | 15 s |
 | `chat.create` | `{ to: [handle], text, client_id, allow_sms?, dry_run? }` | a from-me row with that text in a chat whose participants are exactly `to` | 20 s |
 | `send.file` | `{ chat, name, size, sha256, client_id }`, then `send.file.chunk { client_id, offset, data }` until done (below) | a from-me row with an attachment of that name and size, transfer finished | 60 s |
 | `react` | `{ chat, guid, part, kind, emoji?, remove?, client_id }` | a from-me row with `associated_message_guid` `p:<part>/<guid>` | 10 s |
@@ -176,6 +192,8 @@ Every write carries a `client_id` (a UUID the app makes) so a retry after a drop
 
 `chat.markRead` answers `{ "state": "confirmed", "chat": Chat }`, and `typing.set` answers `{ "state": "best_effort" }`. Rich actions never touch a draft already in the Mac's compose field: if Messages' composer for that chat holds text, `typing.set` does nothing and the others leave the draft as they found it.
 
+**Sending on WhatsApp.** `send.text` to a `whatsapp:` chat goes through WhatsApp for Mac, in the background: `banterd agent` opens the chat with WhatsApp's own `whatsapp://send?phone=` link (WhatsApp isn't brought forward), checks that WhatsApp's chat header names that chat (your own chat's ends in "(You)"), puts the text in the empty composer through Accessibility and posts Return to WhatsApp. serve answers once WhatsApp's store has a from-me row in that chat with that text, and WhatsApp goes back to the chat it was showing. A chat without a phone number (a group, or someone WhatsApp knows only by an anonymous id) answers `unavailable` `not_built`; a composer that holds a draft answers `refused` `draft_open`.
+
 **Downloading an attachment.** An attachment with `available: false` is one the Mac doesn't have: Messages in iCloud synced the message but never fetched the file, or an incoming transfer never started (chat.db: `transfer_state` 0 and no `filename`). Messages fetches one only when its bubble is clicked, its own "Click to Download": opening the chat with the bubble in view doesn't start it, and no menu offers it. So `attachment.download` opens the message in Messages (switching the chat Messages shows, like the other rich actions), presses the bubble that still names the file, and answers `{ "state": "confirmed", "attachment": "<guid>", "message": Message }` once chat.db has the file, with `message.changed` (`what: "attachment"`) for the message so the app swaps its placeholder for the photo. An attachment already on the Mac answers at once without touching Messages. When Messages can't fetch it, it shows "Unable to download Item"; banterd dismisses that and answers `unconfirmed` with `data.reason: "download_failed"` (as it does when chat.db marks the transfer failed). `not_found` when no attachment has that guid. Nothing works while the screen is locked: the capability says `locked`.
 
 **Sending a file.** `send.file` answers `{ "state": "receiving", "offset": N }`: N is how many bytes `banterd` already holds for that `client_id` (0 for a new upload, more after a reconnect), and the app sends `send.file.chunk` from there, at most 256 KiB of base64 each. Every chunk but the last answers `{ "state": "receiving", "offset": <next> }`. A chunk at the wrong offset answers `bad_request` with `data.expected_offset`. The last chunk is answered like any write, `{ "state": "confirmed", "message": Message }`, once the sha256 matches and the row appears; a sha256 mismatch answers `bad_request` and discards the upload.
@@ -192,7 +210,8 @@ Outgoing files are staged in `~/Pictures/.banterd-outbox` (Messages is sandboxed
 | `contacts.changed` | `{ contacts: [{ contact_id, name, handles, photo_hash }] }` |
 | `typing` | `{ chat, active }`, expiring after 60 s. Messages only shows typing in the conversation open on the Mac, so this comes only for the chat `banterd agent` last opened, and only while `typing.set` is `ok` |
 | `capabilities.changed` | `{ capabilities: Capabilities }` |
+| `whatsapp.changed` | `{ whatsapp: { running, synced } }`, when WhatsApp opens or quits on the Mac, or its store changes while it isn't open |
 
 ## MCP
 
-`banterd mcp` speaks MCP over stdio on the same core, for agents through Executor. Its tools are read-mostly: `list_chats`, `read_chat`, `search_messages`, `get_attachment`, `find_contact`, `check_access`, and `send_message` (text, and files by path on the Mac). `send_message`'s `to` is a chat id, or one or more people (phone numbers, emails or contact names, separated by commas): people who already have a conversation get it, and otherwise it starts one with `chat.create`, a group for several. `allow_sms` lets it start one as a text message. Executor gates `send_message` behind approval. It never exposes rich actions until those are built and tested for the app.
+`banterd mcp` speaks MCP over stdio on the same core, for agents through Executor. Its tools are read-mostly: `list_chats`, `read_chat`, `search_messages`, `get_attachment`, `find_contact`, `check_access`, and `send_message` (text, and files by path on the Mac). `send_message`'s `to` is a chat id, or one or more people (phone numbers, emails or contact names, separated by commas): people who already have a conversation get it, and otherwise it starts one with `chat.create`, a group for several. `allow_sms` lets it start one as a text message. Its reads cover WhatsApp too (`whatsapp:` chat ids, with each message's `service`), and `send_message` to a `whatsapp:` chat id sends text there (files aren't built for WhatsApp). Executor gates `send_message` behind approval. It never exposes rich actions until those are built and tested for the app.

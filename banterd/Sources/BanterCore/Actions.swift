@@ -40,12 +40,16 @@ public struct ChatTarget: Equatable {
 
 /// The write methods and their capability states (docs/protocol.md, `hello`).
 public enum Capability {
-    public static let writeMethods = ["send.text", "send.file", "chat.create", "react", "reply", "edit", "unsend", "chat.markRead", "typing.set",
-                                      "attachment.download"]
+    public static let messagesMethods = ["send.text", "send.file", "chat.create", "react", "reply", "edit", "unsend", "chat.markRead", "typing.set",
+                                         "attachment.download"]
+    /// The same writes on a WhatsApp chat: `whatsapp.` and the method. Only send.text is built.
+    public static let whatsAppMethods = ["send.text", "send.file", "react", "reply", "edit", "unsend", "chat.markRead", "typing.set",
+                                         "attachment.download"].map { "whatsapp." + $0 }
+    public static let writeMethods = messagesMethods + whatsAppMethods
     /// chat.create drives Messages' New Message window, and attachment.download clicks a bubble in
     /// its transcript, so they need what the rich actions need.
     public static let richMethods = ["chat.create", "react", "reply", "edit", "unsend", "chat.markRead", "typing.set", "attachment.download"]
-    public static let states: Set<String> = ["ok", "locked", "no_grant", "messages_down", "agent_down", "unknown", "not_built"]
+    public static let states: Set<String> = ["ok", "locked", "no_grant", "messages_down", "whatsapp_down", "agent_down", "unknown", "not_built"]
 
     public static func all(_ state: String) -> [String: String] {
         Dictionary(uniqueKeysWithValues: writeMethods.map { ($0, state) })
@@ -72,15 +76,18 @@ public struct SessionState: Equatable {
     public var messagesRunning: Bool
     public var accessibilityTrusted: Bool
     public var automation: Automation
+    public var whatsAppRunning: Bool
 
-    public init(onConsole: Bool, screenLocked: Bool, messagesRunning: Bool, accessibilityTrusted: Bool, automation: Automation) {
+    public init(onConsole: Bool, screenLocked: Bool, messagesRunning: Bool, accessibilityTrusted: Bool, automation: Automation,
+                whatsAppRunning: Bool = false) {
         self.onConsole = onConsole; self.screenLocked = screenLocked; self.messagesRunning = messagesRunning
-        self.accessibilityTrusted = accessibilityTrusted; self.automation = automation
+        self.accessibilityTrusted = accessibilityTrusted; self.automation = automation; self.whatsAppRunning = whatsAppRunning
     }
 
     public var json: JSON {
         .object([("on_console", .bool(onConsole)), ("screen_locked", .bool(screenLocked)), ("messages_running", .bool(messagesRunning)),
-                 ("accessibility_trusted", .bool(accessibilityTrusted)), ("automation", .string(automation.rawValue))])
+                 ("accessibility_trusted", .bool(accessibilityTrusted)), ("automation", .string(automation.rawValue)),
+                 ("whatsapp_running", .bool(whatsAppRunning))])
     }
 }
 
@@ -90,7 +97,7 @@ extension Capability {
     ///   work while the screen is locked is untested (Q6), so a locked screen reports "unknown".
     /// - rich actions drive Messages' UI: they need Accessibility, Messages, and an unlocked
     ///   console session that is ours. Without the grant they say no_grant even while locked.
-    public static func compute(_ s: SessionState, richBuilt: Bool) -> [String: String] {
+    public static func compute(_ s: SessionState, richBuilt: Bool, whatsAppBuilt: Bool = false) -> [String: String] {
         var caps: [String: String] = [:]
         let send: String
         switch s.automation {
@@ -113,7 +120,31 @@ extension Capability {
         else if !s.messagesRunning { rich = "messages_down" }
         else { rich = "ok" }
         for m in richMethods { caps[m] = rich }
+        // WhatsApp's window, through Accessibility: a send types into its composer.
+        let wa: String
+        if !whatsAppBuilt { wa = "not_built" }
+        else if !s.accessibilityTrusted { wa = "no_grant" }
+        else if !s.onConsole || s.screenLocked { wa = "locked" }
+        else if !s.whatsAppRunning { wa = "whatsapp_down" }
+        else { wa = "ok" }
+        for m in whatsAppMethods { caps[m] = m == "whatsapp.send.text" ? wa : "not_built" }
         return caps
+    }
+}
+
+/// WhatsApp for Mac, through its window: open a chat by its send link, type, Return.
+public protocol WhatsAppDriver: AnyObject {
+    var isBuilt: Bool { get }
+    /// Sends text to the chat WhatsApp opens for this phone number. `isSelf`: it must be your
+    /// own "Message yourself" chat; otherwise its header must show one of `names`.
+    func sendText(phone: String, isSelf: Bool, names: [String], text: String) throws
+}
+
+public final class NotBuiltWhatsApp: WhatsAppDriver {
+    public init() {}
+    public var isBuilt: Bool { false }
+    public func sendText(phone: String, isSelf: Bool, names: [String], text: String) throws {
+        throw BanterError("unavailable", "WhatsApp isn't built into this banterd", reason: "not_built")
     }
 }
 

@@ -36,7 +36,7 @@ case "agent":
     let (strings, raw) = MacStrings.load()
     let ui = AXMessagesUI(strings: raw, messages: strings)
     let service = AgentService(sender: AppleScriptSender(), rich: UIRichActions(ui: ui, strings: strings), session: MacSession.current,
-                               requestGrants: MacSession.requestGrants)
+                               requestGrants: MacSession.requestGrants, whatsApp: AXWhatsApp())
     do {
         try service.serve(socketPath: paths.agentSocket)
     } catch {

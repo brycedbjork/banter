@@ -60,6 +60,25 @@ public struct Doctor {
         ])
         if people.isEmpty { ok = false }
 
+        // WhatsApp's store: counts only. Its absence isn't a fault.
+        var wa: [(String, JSON)] = [("path", .string(paths.whatsApp))]
+        do {
+            if let w = try WhatsAppStore(root: paths.whatsApp, contacts: contacts, caches: paths.caches) {
+                wa.append(("readable", .bool(true)))
+                wa.append(("messages", .int(try w.db.scalarInt("SELECT count(*) FROM ZWAMESSAGE") ?? 0)))
+                wa.append(("chats", .int(try w.db.scalarInt("SELECT count(*) FROM ZWACHATSESSION s WHERE \(w.sessionFilter)") ?? 0)))
+                wa.append(("own_ids", .int(Int64(w.ownJIDs.count))))
+                wa.append(("self_chat", .bool(try w.ownJIDs.contains { try w.session(jid: $0) != nil })))
+                wa.append(("synced", .str(AppleTime.iso(w.lastWrite()))))
+            } else {
+                wa.append(("readable", .bool(false)))
+                wa.append(("error", .string("no store")))
+            }
+        } catch {
+            wa.append(("readable", .bool(false)))
+            wa.append(("error", .string("\(error)")))
+        }
+
         let agent = AgentClient(path: paths.agentSocket)
         var ag: [(String, JSON)] = [("socket", .string(paths.agentSocket)), ("exists", .bool(agent.socketExists)),
                                     ("socket_mode", .str(mode(paths.agentSocket))), ("dir_mode", .str(mode(paths.runDir)))]
@@ -95,6 +114,7 @@ public struct Doctor {
             ("ok", .bool(ok)),
             ("chat_db", .object(db)),
             ("addressbook", ab),
+            ("whatsapp", .object(wa)),
             ("agent", .object(ag)),
             ("signing", .object(signing)),
             ("outbox", .string(paths.outbox)),

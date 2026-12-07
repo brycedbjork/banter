@@ -933,20 +933,38 @@ private slots:
         QCOMPARE(backend.sendText("see you at the airport"), QString());
         QTRY_COMPARE_WITH_TIMEOUT(mac.serverMessagesWithText("see you at the airport"), 1, 10000);
 
-        // What banterd hasn't built for WhatsApp says so, and nothing reaches the Mac.
+        // A tapback key sends WhatsApp's nearest emoji, and the key lights up for it.
         const QString guid = backend.store()->messages(lisbon, 50).last().value("guid").toString();
         QVERIFY(guid.startsWith("whatsapp:"));
-        QCOMPARE(backend.react(guid, 0, "like"), QString("banter can't do this on WhatsApp yet."));
-        QCOMPARE(mac.requests("react").size(), 0);
-        const QVariantMap actions = backend.messageActions(guid);
-        QVERIFY(!actions.value("reactAvailable").toBool());
-        QVERIFY(!actions.value("replyAvailable").toBool());
+        QVariantMap actions = backend.messageActions(guid);
+        QVERIFY(actions.value("reactAvailable").toBool());
+        QVERIFY(actions.value("replyAvailable").toBool());
+        QCOMPARE(actions.value("glyphs").toStringList(), QStringList({"❤️", "👍", "👎", "😂", "😮", "🙏"}));
         QVERIFY(!actions.value("showEdit").toBool());
         QVERIFY(!actions.value("showUnsend").toBool());
-        // Opening a WhatsApp chat never asks the Mac to mark it read.
+        QCOMPARE(backend.react(guid, 0, "love"), QString());
+        QTRY_COMPARE(mac.requests("react").size(), 1);
+        QCOMPARE(mac.requests("react").last().value("params").toObject().value("kind").toString(), QString("emoji"));
+        QCOMPARE(mac.requests("react").last().value("params").toObject().value("emoji").toString(), QString("❤️"));
+        QVERIFY(!mac.requests("react").last().value("params").toObject().value("remove").toBool());
+        QTRY_COMPARE(backend.messageActions(guid).value("myReaction").toString(), QString("love"));
+        // The same key again takes it back.
+        QCOMPARE(backend.react(guid, 0, "love"), QString());
+        QTRY_COMPARE(mac.requests("react").size(), 2);
+        QVERIFY(mac.requests("react").last().value("params").toObject().value("remove").toBool());
+        QTRY_COMPARE(backend.messageActions(guid).value("myReaction").toString(), QString());
+        // Opening a WhatsApp chat with unread messages marks it read on the Mac.
+        backend.setWindowActive(true);
         backend.openChat(tomas);
         QTRY_VERIFY(backend.store()->messageCount(tomas) >= 2);
-        QCOMPARE(mac.requests("chat.markRead").size(), 0);
+        const auto markedTomas = [&mac, &tomas] {
+            for (const QJsonObject &r : mac.requests("chat.markRead"))
+                if (r.value("params").toObject().value("chat").toString() == tomas)
+                    return true;
+            return false;
+        };
+        QTRY_VERIFY(markedTomas());
+        QTRY_COMPARE(backend.chatModel()->get(backend.chatModel()->indexOf(tomas)).value("unread").toInt(), 0);
 
         // WhatsApp closed on the Mac: its sends wait; Messages' still go.
         mac.inject({{"cmd", "capabilities"}, {"capabilities", QJsonObject{{"whatsapp.send.text", "whatsapp_down"}}}});
@@ -983,7 +1001,8 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(backend.chatModel()->get(backend.chatModel()->indexOf(Tahoe)).value("unread").toInt(), 0, 15000);
         QCOMPARE(mac.requests("chat.markRead").size(), 3);
         QVERIFY(backend.notice().isEmpty());
-        QCOMPARE(backend.store()->outbox().size(), 0);
+        // The fake sends chat.changed before its answer: the outbox empties a moment later.
+        QTRY_COMPARE(backend.store()->outbox().size(), 0);
     }
 
     void givesUpOnMarkReadUntilTheChatIsOpenedAgain() {

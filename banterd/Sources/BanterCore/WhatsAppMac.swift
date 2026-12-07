@@ -241,15 +241,26 @@ public final class AXWhatsApp: WhatsAppDriver {
         } else { log("whatsapp: couldn't go back to the chat it showed") }
     }
 
+    /// Failures before anything is typed or pressed (the chat, the bubble or the reply bar
+    /// wasn't found) say so with reason `not_sent`, so a retry with the same client_id runs again.
+    func beforeSending<T>(_ body: () throws -> T) throws -> T {
+        do {
+            return try body()
+        } catch var e as BanterError where e.kind == "internal" {
+            if e.reason == nil { e.reason = "not_sent" }
+            throw e
+        }
+    }
+
     /// Opens the target's chat, checks its header, runs body, then puts WhatsApp back as it was.
     func withChat<T>(_ target: WhatsAppTarget, _ body: (AXUIElement) throws -> T) throws -> T {
-        var w = try window()
+        var w = try beforeSending { try window() }
         let before = header(w)
         var pages = 0
         if let group = target.group {
-            if !isTarget(before, target) { pages = try openGroup(group, w) }
+            if !isTarget(before, target) { pages = try beforeSending { try openGroup(group, w) } }
         } else if let phone = target.phone {
-            try open(phone: phone)
+            try beforeSending { try open(phone: phone) }
         } else {
             throw BanterError.bad("no phone or group")
         }
@@ -258,11 +269,13 @@ public final class AXWhatsApp: WhatsAppDriver {
             if let win = try? window() { w = win }
             restore(before, w, pages: pages)
         }
-        _ = try poll(6, "the chat didn't open") { () -> String? in
-            guard let win = try? window() else { return nil }
-            w = win
-            let h = header(win)
-            return isTarget(h, target) ? h : nil
+        _ = try beforeSending {
+            try poll(6, "the chat didn't open") { () -> String? in
+                guard let win = try? window() else { return nil }
+                w = win
+                let h = header(win)
+                return isTarget(h, target) ? h : nil
+            }
         }
         return try body(w)
     }
@@ -281,10 +294,10 @@ public final class AXWhatsApp: WhatsAppDriver {
     func typeAndSend(_ field: AXUIElement, _ text: String) throws {
         _ = AXUIElementSetAttributeValue(field, kAXFocusedAttribute as CFString, kCFBooleanTrue)
         let r = AXUIElementSetAttributeValue(field, kAXValueAttribute as CFString, text as CFString)
-        guard r == .success else { throw BanterError("internal", "WhatsApp UI: couldn't set the message field (\(r.rawValue))") }
+        guard r == .success else { throw BanterError("internal", "WhatsApp UI: couldn't set the message field (\(r.rawValue))", reason: "not_sent") }
         guard Self.clean(value(field)) == Self.clean(text) else {
             _ = AXUIElementSetAttributeValue(field, kAXValueAttribute as CFString, "" as CFString)
-            throw BanterError("internal", "WhatsApp UI: the message field didn't take the text")
+            throw BanterError("internal", "WhatsApp UI: the message field didn't take the text", reason: "not_sent")
         }
         postKey(36) // Return
         do {
@@ -409,20 +422,20 @@ public final class AXWhatsApp: WhatsAppDriver {
 
     public func react(_ target: WhatsAppTarget, hint: WhatsAppHint, emoji: String, remove: Bool) throws {
         try withChat(target) { w in
-            let b = try bubble(hint, w)
-            try pressMenuItem(b, "react")
+            try beforeSending { try pressMenuItem(try bubble(hint, w), "react") }
             // The tray: WhatsApp's quick six first, then your own reaction in the seventh place
             // when it's another emoji (otherwise a + there opens the picker).
             // It slides in: wait until it has its six and has settled before reading or pressing it.
-            _ = try poll(2, "the reaction tray didn't open") { () -> Bool? in
-                let t = allInApp(limit: 3000) { identifier($0) == "ReactionsTray_ReactionButton" }
-                return t.count >= WhatsAppReactions.quick.count && t.allSatisfy({ !label($0).isEmpty }) ? true : nil
+            _ = try beforeSending {
+                try poll(2, "the reaction tray didn't open") { () -> Bool? in
+                    let t = allInApp(limit: 3000) { identifier($0) == "ReactionsTray_ReactionButton" }
+                    return t.count >= WhatsAppReactions.quick.count && t.allSatisfy({ !label($0).isEmpty }) ? true : nil
+                }
             }
             Thread.sleep(forTimeInterval: 0.6)
             let tray = allInApp(limit: 3000) { identifier($0) == "ReactionsTray_ReactionButton" }
                 .sorted { (frame($0)?.minX ?? 0) < (frame($1)?.minX ?? 0) }
             let selected = tray.firstIndex { bool($0, kAXSelectedAttribute) }
-            let shown = tray.map { label($0).unicodeScalars.map { String($0.value, radix: 16) }.joined(separator: "+") }.joined(separator: " ")
             if remove {
                 guard let i = selected else { cancelOverlays(); return } // nothing of yours there
                 guard i < WhatsAppReactions.quick.count else {
@@ -442,15 +455,17 @@ public final class AXWhatsApp: WhatsAppDriver {
             // Any other emoji: WhatsApp's picker, searched by the emoji itself.
             let plus = findInApp(limit: 3000) { identifier($0) == "ReactionsTray_PlusSign" } ?? (tray.count > WhatsAppReactions.quick.count ? tray[WhatsAppReactions.quick.count] : nil)
             guard let plus, AXUIElementPerformAction(plus, kAXPressAction as CFString) == .success else {
-                cancelOverlays(); throw BanterError("internal", "WhatsApp UI: the reaction picker didn't open (tray: \(shown))")
+                cancelOverlays(); throw BanterError("internal", "WhatsApp UI: the reaction picker didn't open", reason: "not_sent")
             }
-            let search = try poll(2, "the reaction picker didn't open (tray: \(shown))") {
-                findInApp(limit: 3000) { role($0) == kAXTextFieldRole && (attr($0, kAXSubroleAttribute) as String?) == "AXSearchField" }
-            }
-            Thread.sleep(forTimeInterval: 0.4)
-            _ = AXUIElementSetAttributeValue(search, kAXValueAttribute as CFString, emoji as CFString)
-            let pick = try poll(2, "the picker doesn't have this emoji") {
-                findInApp(limit: 3000) { identifier($0) == "ReactionsKeyboard_Reaction" && WhatsAppReactions.same(label($0), emoji) }
+            let pick = try beforeSending { () -> AXUIElement in
+                let search = try poll(2, "the reaction picker didn't open") {
+                    findInApp(limit: 3000) { role($0) == kAXTextFieldRole && (attr($0, kAXSubroleAttribute) as String?) == "AXSearchField" }
+                }
+                Thread.sleep(forTimeInterval: 0.4)
+                _ = AXUIElementSetAttributeValue(search, kAXValueAttribute as CFString, emoji as CFString)
+                return try poll(2, "the picker doesn't have this emoji") {
+                    findInApp(limit: 3000) { identifier($0) == "ReactionsKeyboard_Reaction" && WhatsAppReactions.same(label($0), emoji) }
+                }
             }
             _ = AXUIElementPerformAction(pick, kAXPressAction as CFString)
             // An emoji with skin tones asks which: the one that is exactly this emoji.
@@ -469,9 +484,10 @@ public final class AXWhatsApp: WhatsAppDriver {
     public func reply(_ target: WhatsAppTarget, hint: WhatsAppHint, text: String) throws {
         try withChat(target) { w in
             _ = try composerOrRefuse(w)
-            let b = try bubble(hint, w)
-            try pressMenuItem(b, "reply")
-            let dismiss = try poll(2, "the reply bar didn't open") { find(w, limit: 3000) { identifier($0) == "ReplyContextView_DismissButton" } }
+            let dismiss = try beforeSending { () -> AXUIElement in
+                try pressMenuItem(try bubble(hint, w), "reply")
+                return try poll(2, "the reply bar didn't open") { find(w, limit: 3000) { identifier($0) == "ReplyContextView_DismissButton" } }
+            }
             do {
                 let field = try composerOrRefuse(w)
                 try typeAndSend(field, text)

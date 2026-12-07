@@ -114,7 +114,7 @@ Rectangle {
         // Keys first; a held or not-yet-granted tapback or reply says why. An
         // edit or unsend window that has passed just drops out.
         const hints = [qsTr("↑↓ move")]
-        hints.push(a.reactAvailable === true ? qsTr("1–6 tapback") : (a.reactNote || ""))
+        hints.push(a.reactAvailable === true ? (a.glyphs ? qsTr("1–6 react") : qsTr("1–6 tapback")) : (a.reactNote || ""))
         if (a.replyAvailable === true) hints.push(qsTr("r reply"))
         if (a.text) hints.push(qsTr("c copy"))
         if (a.showEdit === true && a.canEdit === true) hints.push(qsTr("e edit"))

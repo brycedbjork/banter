@@ -65,6 +65,21 @@ int deadlineSeconds(const QString &method) {
     return 10;
 }
 
+// WhatsApp's reactions are emoji: banter's six tapback keys send the nearest of
+// WhatsApp's (banterd maps them the same way, see its WhatsAppReactions).
+const QList<QPair<QString, QString>> &whatsAppReactions() {
+    static const QList<QPair<QString, QString>> list{{"love", "❤️"}, {"like", "👍"},      {"dislike", "👎"},
+                                                     {"laugh", "😂"}, {"emphasize", "😮"}, {"question", "🙏"}};
+    return list;
+}
+
+// Emoji compared without variation selectors: ❤ and ❤️ are the same reaction.
+QString bareEmoji(QString s) {
+    s.remove(QChar(0xFE0F));
+    s.remove(QChar(0xFE0E));
+    return s;
+}
+
 QString reactionGlyph(const QString &kind, const QString &emoji) {
     static const QHash<QString, QString> glyphs{{"love", "♥"},      {"like", "👍"},     {"dislike", "👎"},
                                                 {"laugh", "😂"},     {"emphasize", "‼"}, {"question", "?"},
@@ -1358,17 +1373,24 @@ QString Backend::sendReply(const QString &guid, int part, const QString &text) {
     return enqueue("reply", chat, {{"chat", chat}, {"guid", guid}, {"part", part}, {"text", trimmed}});
 }
 
-QString Backend::react(const QString &guid, int part, const QString &kind, const QString &emoji) {
+QString Backend::react(const QString &guid, int part, const QString &tapback, const QString &chosen) {
     const QJsonObject message = m_store->message(guid);
     const QString chat = message.value("chat").toString();
     if (chat.isEmpty())
         return tr("That message isn't here any more.");
+    QString kind = tapback, emoji = chosen;
+    if (guid.startsWith(QLatin1String("whatsapp:")) && kind != "emoji") {
+        for (const auto &[k, e] : whatsAppReactions())
+            if (k == kind)
+                emoji = e;
+        kind = "emoji";
+    }
     // Choosing the tapback already there takes it back, as in Messages.
     bool remove = false;
     for (const auto &value : message.value("reactions").toArray()) {
         const QJsonObject r = value.toObject();
         if (r.value("from_me").toBool() && r.value("kind").toString() == kind && r.value("part").toInt() == part
-            && (kind != "emoji" || r.value("emoji").toString() == emoji))
+            && (kind != "emoji" || bareEmoji(r.value("emoji").toString()) == bareEmoji(emoji)))
             remove = true;
     }
     QJsonObject params{{"chat", chat}, {"guid", guid}, {"part", part}, {"kind", kind}};
@@ -1404,8 +1426,8 @@ void Backend::retryMarkRead(const QString &chat) {
 QString Backend::markRead(const QString &chat) {
     if (chat.isEmpty())
         return {};
-    if (refuses("chat.markRead"))
-        return explainCapability("chat.markRead");
+    if (refuses(capabilityKey("chat.markRead", chat)))
+        return explainCapability(capabilityKey("chat.markRead", chat));
     // Bounded: after MarkReadTries failures in a row it waits for the chat to
     // be opened again.
     if (m_markReadFailures.value(chat) >= MarkReadTries)
@@ -1575,6 +1597,20 @@ QVariantMap Backend::messageActions(const QString &guid) const {
     for (const auto &value : m.value("reactions").toArray())
         if (value.toObject().value("from_me").toBool())
             myReaction = value.toObject().value("kind").toString();
+    // On WhatsApp the keys stand for its emoji: your reaction lights the key it came from.
+    QStringList glyphs;
+    if (whatsApp) {
+        QString mine;
+        for (const auto &value : m.value("reactions").toArray())
+            if (value.toObject().value("from_me").toBool())
+                mine = bareEmoji(value.toObject().value("emoji").toString());
+        myReaction.clear();
+        for (const auto &[k, e] : whatsAppReactions()) {
+            glyphs << e;
+            if (!mine.isEmpty() && bareEmoji(e) == mine)
+                myReaction = k;
+        }
+    }
 
     auto note = [this](const QString &method) {  // method: a capability key
         const QString state = capability(method);
@@ -1588,6 +1624,8 @@ QVariantMap Backend::messageActions(const QString &guid) const {
     result["text"] = text;
     result["fromMe"] = fromMe;
     result["myReaction"] = myReaction;
+    if (!glyphs.isEmpty())
+        result["glyphs"] = glyphs;
     result["react"] = capability(key("react"));
     result["reactAvailable"] = !refuses(key("react"));
     result["reactNote"] = note(key("react"));
@@ -2128,9 +2166,9 @@ void Backend::notifyIncoming(const QJsonObject &incoming) {
                                                               sender.value("photo_hash").toString()));
     note.image = photo;
     note.actions = QStringList{"default", tr("Open"), "reply", tr("Reply")};
-    if (!refuses("react"))
+    if (!refuses(capabilityKey("react", chatGuid)))
         note.actions << "like" << "👍";
-    if (!refuses("chat.markRead"))
+    if (!refuses(capabilityKey("chat.markRead", chatGuid)))
         note.actions << "read" << tr("Mark read");
     m_notifier->show(note);
 }

@@ -413,11 +413,16 @@ public final class AXWhatsApp: WhatsAppDriver {
             try pressMenuItem(b, "react")
             // The tray: WhatsApp's quick six first, then your own reaction in the seventh place
             // when it's another emoji (otherwise a + there opens the picker).
-            let tray = try poll(2, "the reaction tray didn't open") { () -> [AXUIElement]? in
+            // It slides in: wait until it has its six and has settled before reading or pressing it.
+            _ = try poll(2, "the reaction tray didn't open") { () -> Bool? in
                 let t = allInApp(limit: 3000) { identifier($0) == "ReactionsTray_ReactionButton" }
-                return t.isEmpty ? nil : t
-            }.sorted { (frame($0)?.minX ?? 0) < (frame($1)?.minX ?? 0) }
+                return t.count >= WhatsAppReactions.quick.count && t.allSatisfy({ !label($0).isEmpty }) ? true : nil
+            }
+            Thread.sleep(forTimeInterval: 0.6)
+            let tray = allInApp(limit: 3000) { identifier($0) == "ReactionsTray_ReactionButton" }
+                .sorted { (frame($0)?.minX ?? 0) < (frame($1)?.minX ?? 0) }
             let selected = tray.firstIndex { bool($0, kAXSelectedAttribute) }
+            let shown = tray.map { label($0).unicodeScalars.map { String($0.value, radix: 16) }.joined(separator: "+") }.joined(separator: " ")
             if remove {
                 guard let i = selected else { cancelOverlays(); return } // nothing of yours there
                 guard i < WhatsAppReactions.quick.count else {
@@ -426,21 +431,23 @@ public final class AXWhatsApp: WhatsAppDriver {
                                       reason: "custom_reaction")
                 }
                 _ = AXUIElementPerformAction(tray[i], kAXPressAction as CFString)
+                Thread.sleep(forTimeInterval: 0.6)
                 return
             }
             if let i = tray.prefix(WhatsAppReactions.quick.count).firstIndex(where: { WhatsAppReactions.same(label($0), emoji) }) {
-                if i != selected { _ = AXUIElementPerformAction(tray[i], kAXPressAction as CFString) } else { cancelOverlays() }
+                if i != selected { _ = AXUIElementPerformAction(tray[i], kAXPressAction as CFString); Thread.sleep(forTimeInterval: 0.6) } else { cancelOverlays() }
                 return
             }
             if let i = selected, i >= WhatsAppReactions.quick.count, WhatsAppReactions.same(label(tray[i]), emoji) { cancelOverlays(); return }
             // Any other emoji: WhatsApp's picker, searched by the emoji itself.
             let plus = findInApp(limit: 3000) { identifier($0) == "ReactionsTray_PlusSign" } ?? (tray.count > WhatsAppReactions.quick.count ? tray[WhatsAppReactions.quick.count] : nil)
             guard let plus, AXUIElementPerformAction(plus, kAXPressAction as CFString) == .success else {
-                cancelOverlays(); throw BanterError("internal", "WhatsApp UI: the reaction picker didn't open")
+                cancelOverlays(); throw BanterError("internal", "WhatsApp UI: the reaction picker didn't open (tray: \(shown))")
             }
-            let search = try poll(2, "the reaction picker didn't open") {
+            let search = try poll(2, "the reaction picker didn't open (tray: \(shown))") {
                 findInApp(limit: 3000) { role($0) == kAXTextFieldRole && (attr($0, kAXSubroleAttribute) as String?) == "AXSearchField" }
             }
+            Thread.sleep(forTimeInterval: 0.4)
             _ = AXUIElementSetAttributeValue(search, kAXValueAttribute as CFString, emoji as CFString)
             let pick = try poll(2, "the picker doesn't have this emoji") {
                 findInApp(limit: 3000) { identifier($0) == "ReactionsKeyboard_Reaction" && WhatsAppReactions.same(label($0), emoji) }
@@ -453,6 +460,7 @@ public final class AXWhatsApp: WhatsAppDriver {
                 guard let tone = tones.first(where: { label($0) == emoji }) ?? tones.first(where: { WhatsAppReactions.same(label($0), emoji) }) ?? tones.first else { return }
                 _ = AXUIElementPerformAction(tone, kAXPressAction as CFString)
             }
+            Thread.sleep(forTimeInterval: 0.6)
         }
     }
 

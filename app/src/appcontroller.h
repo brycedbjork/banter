@@ -4,8 +4,8 @@
 #include <QString>
 
 // What the window needs from the process around it, handed to QML as `app`:
-// whether banter runs in the background (closing hides the window, so
-// notifications keep coming), and requests from other `banter` invocations
+// whether banter started in the background (no window until it's asked for),
+// and requests from other `banter` invocations
 // over D-Bus, such as `banter quick-reply` from a Hyprland binding.
 class AppController : public QObject {
     Q_OBJECT

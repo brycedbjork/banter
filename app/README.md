@@ -50,7 +50,7 @@ o.bind("SUPER + ALT + M", "Reply in banter", "banter quick-reply")
 o.window({ class = "^banter$", title = "^banter · quick reply$" }, { float = true, center = true })
 ```
 
-`banter quick-reply` hands the request to a running banter over D-Bus, or starts one in the background. Notifications need banter running: `banter --background` starts it without a window (closing the window then hides it instead of quitting), for example from `~/.config/hypr/autostart.lua`.
+`banter quick-reply` hands the request to a running banter over D-Bus, or starts one in the background. Notifications need banter running, so closing its window only hides it (`ctrl q` quits), and launching banter again shows it. `banter --background` starts it without a window; put it in `~/.config/hypr/autostart.lua` (`o.launch_on_start("banter --background")`) so notifications come from login on.
 
 ## Keys
 
@@ -73,7 +73,7 @@ o.window({ class = "^banter$", title = "^banter · quick reply$" }, { float = tr
 | `esc` | Back to typing; in a narrow window, back to the list |
 | `ctrl r` | Retry the connection now |
 | `?` | Every key |
-| `ctrl q` | Quit (asks if something is still waiting to send) |
+| `ctrl q` | Quit (asks if something is still waiting to send); closing the window only hides it, so notifications keep coming |
 
 ## Develop
 

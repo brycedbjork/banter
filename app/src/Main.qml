@@ -30,8 +30,10 @@ ApplicationWindow {
     onActiveChanged: backend.windowActive = active
     Component.onCompleted: backend.windowActive = active
 
+    // Closing the window hides it and banter keeps running, so notifications
+    // keep coming; ctrl q quits.
     onClosing: (close) => {
-        if (app.background && !quitting) {
+        if (!quitting) {
             close.accepted = false
             win.hide()
         }

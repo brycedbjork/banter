@@ -1797,6 +1797,42 @@ private slots:
         QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
     }
 
+    void closingTheWindowKeepsBanterRunning() {
+        QTemporaryDir dir;
+        Translator translator(dir.path() + "/language");
+        QCoreApplication::installTranslator(&translator);
+        Theme theme(dir.path());
+        FakeMac mac;
+        Backend backend(mac.config());
+        backend.notifier()->setEnabled(false);
+        backend.store()->setMeta("setup_done", "1");
+        AppController controller(false); // started with a window, not --background
+        backend.start();
+        QVERIFY(waitLive(backend));
+
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.rootContext()->setContextProperty("app", &controller);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window);
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        QSignalSpy quit(qApp, &QCoreApplication::aboutToQuit);
+        // Closing hides the window; banter stays up for notifications.
+        window->close();
+        QTRY_VERIFY(!window->isVisible());
+        QTest::qWait(200);
+        QCOMPARE(quit.count(), 0);
+        QCOMPARE(backend.connectionState(), QString("live"));
+        // Launching banter again (Activate over D-Bus) brings it back.
+        emit controller.activateRequested();
+        QTRY_VERIFY(window->isVisible());
+        QCoreApplication::removeTranslator(&translator);
+    }
+
 private:
     static QString Priya() { return "iMessage;-;priya"; }
 };

@@ -388,8 +388,8 @@ public final class AXMessagesUI: MessagesUI {
     /// The selected conversation's row, in view. The list holds only the rows on screen; for a
     /// selected row scrolled out of view, AXSelectedChildren answers a stand-in that isn't one of
     /// them and offers no actions: placed just below the list when the row is below, with an
-    /// infinite frame when it's above. So the list is paged toward it, a page at a time, and the
-    /// other way if 12 pages don't bring it.
+    /// infinite frame when it's above, though not always. So the list is paged toward it, a page
+    /// at a time, and the other way if 5 pages don't bring it.
     func selectedConversation() throws -> AXUIElement {
         let list = try poll(1.5, "the conversation list") { () -> AXUIElement? in
             guard let w = try? mainWindow() else { return nil }
@@ -412,12 +412,14 @@ public final class AXMessagesUI: MessagesUI {
             guard let row = up ? rows.first : rows.last,
                   AXUIElementPerformAction(row, (up ? "AXScrollUpByPage" : "AXScrollDownByPage") as CFString) == .success else { return false }
             pagedConversations += up ? -1 : 1
-            Thread.sleep(forTimeInterval: 0.3)
+            Thread.sleep(forTimeInterval: 0.2)
             return true
         }
-        for up in [above, !above] {
+        // The stand-in's place is only a guess at the way: a short look that way, then a long one
+        // the other.
+        for (up, limit) in [(above, 5), (!above, 15)] {
             var moved = 0
-            while moved < 12 {
+            while moved < limit {
                 if let row = inView() { return row }
                 guard page(up) else { break }
                 moved += 1

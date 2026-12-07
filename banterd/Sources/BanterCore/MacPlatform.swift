@@ -450,6 +450,11 @@ public final class AXMessagesUI: MessagesUI {
 
     public func cancelOverlays() {
         for m in openMenus() { _ = AXUIElementPerformAction(m, kAXCancelAction as CFString) }
+        // The tapback picker closes itself once a tapback is pressed; one left open (the tapback
+        // was already as asked, or a press failed) covers the whole window until cancelled.
+        if let a = try? app(), let picker = find(a, limit: 400, { identifier($0) == "TapbackPickerCollectionView" }) {
+            _ = AXUIElementPerformAction(picker, kAXCancelAction as CFString)
+        }
         if let t = replyView() { _ = AXUIElementPerformAction(t, kAXCancelAction as CFString) }
     }
 

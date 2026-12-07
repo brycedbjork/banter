@@ -26,7 +26,7 @@ Each line is one JSON-RPC 2.0 object, UTF-8, ending in `\n`. No line may contain
 | `refused` | -32005 | Messages' own rules forbid it (edit past 15 minutes or 5 edits, unsend past 2 minutes, editing or unsending someone else's message, edit or unsend outside iMessage), or WhatsApp's composer holds a draft (`draft_open`) or the chat has none (`read_only`); `error.data.reason` says which |
 | `unconfirmed` | -32006 | the action was performed but no matching row appeared before the deadline |
 | `cursor_expired` | -32007 | `subscribe`'s cursor can't be replayed (another database, unreadable, or older than 30 days) |
-| `internal` | -32603 | a bug, or Messages' window didn't do what banterd expected; `error.message` says what. `error.data.reason` is `not_sent` when it failed before anything could reach anyone (the chat or the bubble wasn't found, the reply view never opened) |
+| `internal` | -32603 | a bug, or Messages' or WhatsApp's window didn't do what banterd expected; `error.message` says what. `error.data.reason` is `not_sent` when it failed before anything could reach anyone (the chat or the bubble wasn't found, the reply view never opened) |
 
 ## Identifiers
 

@@ -185,6 +185,12 @@ public final class AXWhatsApp: WhatsAppDriver {
             let found = rows(named: want, in: list)
             if found.count > 1 { pageBack(list, pages); throw BanterError("internal", "WhatsApp UI: two chats in the list have this group's name") }
             if let row = found.first {
+                // A row cut off at the list's edge or under its search bar doesn't open when
+                // pressed: scroll it in first (one more page back afterwards covers that scroll).
+                let at = frame(row)
+                _ = AXUIElementPerformAction(row, "AXScrollToVisible" as CFString)
+                Thread.sleep(forTimeInterval: 0.2)
+                if frame(row) != at { pages += 1; Thread.sleep(forTimeInterval: 0.2) }
                 let r = AXUIElementPerformAction(row, kAXPressAction as CFString)
                 guard r == .success else { pageBack(list, pages); throw BanterError("internal", "WhatsApp UI: couldn't press the group's row (\(r.rawValue))") }
                 return pages

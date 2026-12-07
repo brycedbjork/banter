@@ -863,6 +863,29 @@ private slots:
         QCOMPARE(backend.store()->outbox().size(), 0);
     }
 
+    void aWriteBanterdCantDoFailsOnceInsteadOfLooping() {
+        FakeMac mac;
+        Backend backend(mac.config({"--no-whatsapp-groups"}));
+        backend.notifier()->setEnabled(false);
+        backend.start();
+        QVERIFY(waitLive(backend));
+        // banterd can't send to a WhatsApp group yet, though whatsapp.send.text is ok.
+        const QString group = "whatsapp:120363000000000001@g.us";
+        backend.openChat(group);
+        QCOMPARE(backend.sendText("does the 14th work?"), QString());
+        QTRY_VERIFY_WITH_TIMEOUT([&] {
+            const auto items = backend.store()->outbox(group);
+            return items.size() == 1 && items.first().state == "failed";
+        }(), 10000);
+        QVERIFY(backend.store()->outbox(group).first().error.contains("groups"));
+        // Asked once, not over and over; and a later send isn't stuck behind it.
+        QTest::qWait(1500);
+        QCOMPARE(mac.requests("send.text").size(), 1);
+        backend.openChat(Dad);
+        backend.sendText("on my way");
+        QTRY_COMPARE_WITH_TIMEOUT(mac.serverMessagesWithText("on my way"), 1, 10000);
+    }
+
     void holdsActionsWhileLockedThenSendsThem() {
         FakeMac mac;
         Backend backend(mac.config({"--caps", R"({"react":"locked","chat.markRead":"locked"})"}));

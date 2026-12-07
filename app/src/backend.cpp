@@ -1138,6 +1138,17 @@ void Backend::pump() {
     for (const OutboxItem &item : m_store->outbox()) {
         if (item.state == "failed")
             continue;
+        // banterd held this one though the capability says ok (WhatsApp closed
+        // a moment ago, say): give it a few seconds before asking again, never
+        // a tight loop.
+        if (item.state == "held" && m_heldAt.contains(item.clientId)) {
+            const qint64 since = m_heldAt.value(item.clientId).msecsTo(QDateTime::currentDateTimeUtc());
+            if (since < HeldRetryMs) {
+                QTimer::singleShot(HeldRetryMs - since + 50, this, &Backend::pump);
+                continue;
+            }
+            m_heldAt.remove(item.clientId);
+        }
         const QString key = capabilityKey(item.method, item.chat);
         const QString state = capability(key);
         if (refuses(key)) {
@@ -1274,7 +1285,16 @@ void Backend::finishWrite(const QString &clientId, const QJsonValue &result, con
         // the first result instead of sending twice.
         m_store->updateOutbox(clientId, "queued");
     } else if (error.kind == "unavailable") {
-        m_store->updateOutbox(clientId, "held", error.data.value("reason").toString("unknown"));
+        const QString reason = error.data.value("reason").toString("unknown");
+        if (reason == "not_built" || reason == "no_grant") {
+            // banterd can't do this one at all (a WhatsApp group, say): it won't
+            // change by itself, so say why under the message instead of retrying.
+            m_matched.remove(clientId);
+            m_store->updateOutbox(clientId, "failed", error.message.isEmpty() ? tr("banterd can't do this yet.") : error.message);
+        } else {
+            m_store->updateOutbox(clientId, "held", reason);
+            m_heldAt.insert(clientId, QDateTime::currentDateTimeUtc());
+        }
     } else if (error.kind == "unconfirmed") {
         m_matched.remove(clientId);
         m_store->updateOutbox(clientId, "failed",

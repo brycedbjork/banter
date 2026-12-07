@@ -1059,6 +1059,32 @@ private slots:
         QVERIFY(!asked[0].value("params").toObject().value("client_id").toString().isEmpty());
     }
 
+    void downloadsByItselfInTheOpenChat() {
+        FakeMac mac;
+        Backend backend(mac.config());
+        backend.notifier()->setEnabled(false);
+        backend.start();
+        QVERIFY(waitLive(backend));
+        auto lake = [&] {
+            for (int i = 0; i < backend.threadModel()->rowCount(); ++i)
+                for (const QVariant &a : backend.threadModel()->get(i).value("attachments").toList())
+                    if (a.toMap().value("guid") == "att-lake")
+                        return a.toMap();
+            return QVariantMap();
+        };
+        // Not while banter isn't the focused window.
+        backend.openChat(Climb);
+        QTRY_VERIFY_WITH_TIMEOUT(!lake().isEmpty(), 10000);
+        QTest::qWait(300);
+        QCOMPARE(mac.requests("attachment.download").size(), 0);
+        // Focused, with the chat open: asked for once, then the photo.
+        backend.setWindowActive(true);
+        QTRY_COMPARE_WITH_TIMEOUT(mac.requests("attachment.download").size(), 1, 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(lake().value("image").toBool(), 10000);
+        QTest::qWait(300);
+        QCOMPARE(mac.requests("attachment.download").size(), 1);
+    }
+
     void saysWhenTheMacCantDownload() {
         auto lakeIn = [](Backend &backend) {
             for (int i = 0; i < backend.threadModel()->rowCount(); ++i)

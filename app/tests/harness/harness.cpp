@@ -93,7 +93,7 @@ int main(int argc, char *argv[]) {
         size = QSize(620, 1000);
     else if (scenario != "main" && scenario != "whatsapp")
         size = QSize(900, 620);
-    if (scenario == "quickreply" || scenario == "links" || scenario == "download")
+    if (scenario == "quickreply" || scenario == "links" || scenario == "download" || scenario == "whatsapp-media")
         size = QSize(1270, 1000);
     if (parser.isSet(sizeOption)) {
         const QStringList wh = parser.value(sizeOption).split('x');
@@ -162,6 +162,16 @@ int main(int argc, char *argv[]) {
         typeText(window, "booking the hotel tonight");
     } else if (scenario == "links") {
         open("iMessage;+;climb");
+    } else if (scenario == "whatsapp-media") {
+        // WhatsApp's link previews (a small image beside the title; a bare link's card) and
+        // documents (WhatsApp's picture of the first page; one the Mac doesn't have).
+        open("whatsapp:14155550166@s.whatsapp.net");
+        QTest::qWait(800);
+    } else if (scenario == "lightbox-standin") {
+        // A WhatsApp photo the Mac doesn't have: its small preview, at the photo's shape.
+        open("whatsapp:120363000000000001@g.us");
+        QTest::qWait(800);
+        QMetaObject::invokeMethod(thread, "imageRequested", Q_ARG(QString, "whatsapp:att:tram"));
     } else if (scenario == "download") {
         // A photo the Mac never downloaded, picked: Download on the Mac, with its key.
         open("iMessage;+;climb");

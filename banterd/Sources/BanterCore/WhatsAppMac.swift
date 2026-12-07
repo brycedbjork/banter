@@ -338,6 +338,9 @@ public final class AXWhatsApp: WhatsAppDriver {
             _ = AXUIElementSetAttributeValue(field, kAXValueAttribute as CFString, "" as CFString)
             throw BanterError("internal", "WhatsApp UI: the message field didn't take the text", reason: "not_sent")
         }
+        // WhatsApp fetches a link's preview while the link sits in the composer and sends a bare
+        // link when Return comes first: give it a moment.
+        if WhatsAppStore.firstURL(text) != nil { Thread.sleep(forTimeInterval: 2.5) }
         postKey(36) // Return
         do {
             _ = try poll(4, "Return didn't send") { Self.clean(value(field)).isEmpty ? true : nil }

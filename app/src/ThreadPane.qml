@@ -594,6 +594,7 @@ Rectangle {
                 }
                 onPickAction: (action, argument) => pane.doAction(action, argument)
                 onViewImage: (guid) => pane.imageRequested(guid)
+                onOpenFile: (guid) => backend.openAttachment(guid)
                 onDownloadRequested: (guid) => { const error = backend.downloadAttachment(guid); if (error) pane.toast(error) }
                 TapHandler {
                     acceptedButtons: Qt.LeftButton

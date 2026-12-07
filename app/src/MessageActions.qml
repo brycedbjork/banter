@@ -40,7 +40,7 @@ Item {
     readonly property bool wantEdit: actions.showEdit === true && actions.canEdit === true
     readonly property bool wantUnsend: actions.showUnsend === true && actions.canUnsend === true
     readonly property var attachments: message && message.attachments ? message.attachments : []
-    readonly property bool wantOpen: attachments.some(a => a.available !== false)
+    readonly property bool wantOpen: attachments.some(a => a.available !== false || !!a.standIn)
     // A photo or file the Mac doesn't have yet: download it there instead.
     readonly property bool wantDownload: attachments.some(a => !!a.downloadable)
 

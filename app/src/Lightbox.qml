@@ -5,15 +5,17 @@ import QtMultimedia
 // cropped): the thumbnail at once, then the full-size image, or the video
 // playing, when banterd has sent it. ← → step through the chat's photos and
 // videos, space plays and pauses a video, o opens it in the default app, and
-// esc or a click outside closes it.
+// esc or a click outside closes it. A photo or video that isn't on the Mac shows
+// the small preview WhatsApp keeps, at the photo's shape, and says so.
 Item {
     id: box
     visible: false
-    property var photos: [] // [{guid, thumb, aspect, video}] in thread order
+    property var photos: [] // [{guid, thumb, aspect, video, standIn}] in thread order
     property int index: -1
     property string full: ""
     readonly property var current: index >= 0 && index < photos.length ? photos[index] : null
     readonly property bool isVideo: !!current && current.video === true
+    readonly property bool standIn: !!current && current.standIn === true
     signal closed()
 
     function collect() {
@@ -23,8 +25,9 @@ Item {
             if (row.type !== "message" || !row.attachments)
                 continue
             for (const a of row.attachments)
-                if (a.image && a.available !== false)
-                    list.push({ guid: a.guid, thumb: a.thumb || "", aspect: a.aspect, video: a.video === true })
+                if (a.image && (a.available !== false || a.standIn))
+                    list.push({ guid: a.guid, thumb: a.thumb || "", aspect: a.aspect, video: a.video === true,
+                                standIn: a.standIn === true })
         }
         return list
     }
@@ -42,7 +45,7 @@ Item {
     function load() {
         player.stop()
         full = ""
-        if (current)
+        if (current && !current.standIn)
             backend.viewAttachment(current.guid)
     }
 
@@ -100,14 +103,31 @@ Item {
     }
 
     // The thumbnail fills in until the full image or the video's first frame is up.
+    // A stand-in is a small square crop: shown at the photo's shape, no bigger than it
+    // reads, filled.
     Image {
         id: thumb
-        anchors.fill: parent
-        anchors.margins: 48
+        readonly property real aspect: box.current && box.current.aspect > 0 ? box.current.aspect : 0.66
+        readonly property real standInWidth: Math.min(parent.width - 96, 480, (parent.height - 160) / aspect)
+        anchors.centerIn: parent
+        width: box.standIn ? standInWidth : parent.width - 96
+        height: box.standIn ? standInWidth * aspect : parent.height - 96
         visible: box.isVideo ? !video.shown : fullImage.status !== Image.Ready
         source: box.current ? box.current.thumb : ""
-        fillMode: Image.PreserveAspectFit
+        fillMode: box.standIn ? Image.PreserveAspectCrop : Image.PreserveAspectFit
         asynchronous: true
+    }
+    Text {
+        objectName: "lightboxStandIn"
+        visible: box.standIn
+        anchors.top: thumb.bottom
+        anchors.topMargin: 12
+        anchors.horizontalCenter: parent.horizontalCenter
+        text: box.isVideo ? qsTr("WhatsApp's preview · the video isn't on the Mac yet")
+                          : qsTr("WhatsApp's preview · the photo isn't on the Mac yet")
+        color: "#bbbbbb"
+        font.family: theme.font
+        font.pixelSize: 12
     }
     Image {
         id: fullImage
@@ -146,7 +166,7 @@ Item {
     // Over the thumbnail while the video comes from the Mac, or when it can't play.
     Text {
         anchors.centerIn: parent
-        visible: box.isVideo && (!box.full || player.mediaStatus === MediaPlayer.InvalidMedia)
+        visible: box.isVideo && !box.standIn && (!box.full || player.mediaStatus === MediaPlayer.InvalidMedia)
         text: player.mediaStatus === MediaPlayer.InvalidMedia ? qsTr("banter can't play this video · o opens it")
                                                               : qsTr("Loading video…")
         color: "#eeeeee"
@@ -210,8 +230,8 @@ Item {
         anchors.horizontalCenter: parent.horizontalCenter
         anchors.bottomMargin: 12
         text: (box.photos.length > 1 ? qsTr("%1 of %2").arg(box.index + 1).arg(box.photos.length) + "   ·   ← → " : "")
-              + (box.isVideo ? qsTr("space play   ·   , . skip   ·   ") : "")
-              + qsTr("o open   ·   esc close")
+              + (box.isVideo && !box.standIn ? qsTr("space play   ·   , . skip   ·   ") : "")
+              + (box.standIn ? qsTr("esc close") : qsTr("o open   ·   esc close"))
         color: "#bbbbbb"
         font.family: theme.font
         font.pixelSize: 11
@@ -227,7 +247,7 @@ Item {
             else if (event.key === Qt.Key_Right || event.key === Qt.Key_Down) box.step(1)
             else if (event.text === ",") box.seek(-5000)
             else if (event.text === ".") box.seek(5000)
-            else if (event.text === "o" && box.current) { player.pause(); backend.openAttachment(box.current.guid) }
+            else if (event.text === "o" && box.current && !box.standIn) { player.pause(); backend.openAttachment(box.current.guid) }
             else return
             event.accepted = true
         }

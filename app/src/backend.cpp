@@ -693,6 +693,30 @@ QString Backend::formatSize(qint64 bytes) {
     return tr("%1 MB").arg(QLocale().toString(bytes / 1048576.0, 'f', 1));
 }
 
+// A file's kind in a few letters, for its card: its extension, else its type's.
+QString Backend::fileMark(const QString &name, const QString &mime) {
+    if (mime.startsWith("audio/"))
+        return QStringLiteral("▶");
+    const int dot = name.lastIndexOf('.');
+    const QString ext = dot > 0 ? name.mid(dot + 1) : QString();
+    if (!ext.isEmpty() && ext.size() <= 4 && !ext.contains(' '))
+        return ext.toUpper();
+    static const QHash<QString, QString> known{{"application/pdf", "PDF"}, {"text/plain", "TXT"}, {"application/zip", "ZIP"},
+                                               {"text/vcard", "VCF"}, {"text/csv", "CSV"}};
+    const QString base = mime.section(';', 0, 0).trimmed();
+    if (known.contains(base))
+        return known.value(base);
+    const QString sub = base.section('/', 1);
+    return sub.size() >= 2 && sub.size() <= 4 ? sub.toUpper() : QStringLiteral("FILE");
+}
+
+// Under a file's name on its card: its kind and size.
+QString Backend::fileDetail(const QString &name, const QString &mime, qint64 bytes) {
+    const QString mark = fileMark(name, mime);
+    const QString kind = mime.startsWith("audio/") ? tr("Audio") : mark == "FILE" ? QString() : mark;
+    return kind.isEmpty() ? formatSize(bytes) : kind + " · " + formatSize(bytes);
+}
+
 QList<QVariantMap> Backend::threadRows() const {
     QList<QVariantMap> rows;
     if (m_currentChat.isEmpty())
@@ -773,10 +797,15 @@ QList<QVariantMap> Backend::threadRows() const {
             const QString attachmentGuid = a.value("guid").toString();
             const QString mime = a.value("mime").toString();
             const bool available = a.value("available").toBool(true);
-            const bool image = mime.startsWith("image/") && available;
-            const bool video = mime.startsWith("video/") && available && !a.value("is_voice").toBool();
+            // banterd says when attachment.get thumb answers without the original on the Mac:
+            // WhatsApp's own small preview of a photo, a video or a document's first page.
+            const bool hasThumb = a.contains("thumb") ? a.value("thumb").toBool() : available;
+            const bool standIn = !available && hasThumb;
+            const bool image = mime.startsWith("image/") && (available || standIn);
+            const bool video = mime.startsWith("video/") && (available || standIn) && !a.value("is_voice").toBool();
+            const bool pagePreview = !image && !video && a.value("thumb").toBool();
             QString thumb;
-            if (image || video) {
+            if (image || video || pagePreview) {
                 const QString path = m_cache->attachment(attachmentGuid, "thumb");
                 if (!path.isEmpty())
                     thumb = QUrl::fromLocalFile(path).toString();
@@ -784,6 +813,8 @@ QList<QVariantMap> Backend::threadRows() const {
                     fetchAttachment(attachmentGuid, "thumb");
             }
             const QString macDownload = available ? QString() : m_macDownloads.value(attachmentGuid);
+            // Download on the Mac, where banterd can do it at all.
+            const bool canDownload = capability(capabilityKey("attachment.download", attachmentGuid)) != "not_built";
             QString label = a.value("name").toString();
             if (a.value("is_voice").toBool())
                 label = tr("Voice message · %1").arg(durationText(a.value("duration").toDouble()));
@@ -793,20 +824,25 @@ QList<QVariantMap> Backend::threadRows() const {
                                        {"label", label},
                                        {"size", formatSize(qint64(a.value("size").toDouble()))},
                                        // Photos and videos show alone, as in Messages; other files
-                                       // keep their size under the name.
+                                       // are a card with their kind and size under the name.
                                        {"caption", macDownload == "downloading" ? tr("Downloading on the Mac…")
                                                    : !macDownload.isEmpty()     ? macDownload
                                                    : !available                 ? tr("Not downloaded on the Mac yet")
-                                                   : (image || video)           ? QString()
-                                                                                : formatSize(qint64(a.value("size").toDouble()))},
+                                                                                : QString()},
+                                       {"detail", fileDetail(a.value("name").toString(), mime, qint64(a.value("size").toDouble()))},
+                                       {"kindMark", fileMark(a.value("name").toString(), mime)},
                                        // Download on the Mac is offered while it isn't there
                                        // and isn't on its way.
-                                       {"downloadable", !available && macDownload != "downloading"},
+                                       {"downloadable", !available && macDownload != "downloading" && canDownload},
                                        {"downloading", macDownload == "downloading"},
                                        {"mime", mime},
                                        {"image", image || video},
                                        {"video", video},
                                        {"thumb", thumb},
+                                       // A stand-in is WhatsApp's small square crop: shown at the
+                                       // photo's own shape, filled.
+                                       {"standIn", standIn && (image || video)},
+                                       {"pagePreview", pagePreview},
                                        {"aspect", width > 0 && height > 0 ? height / width : 0.66},
                                        {"available", available}};
             if (actionPart < 0)

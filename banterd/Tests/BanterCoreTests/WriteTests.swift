@@ -33,25 +33,27 @@ final class FakeRich: RichActions {
     var calls: [String] = []
     init(_ f: Fixture) { fixture = f }
     var isBuilt: Bool { true }
-    func react(_ chat: ChatTarget, guid: String, part: Int, kind: String, emoji: String?, remove: Bool) throws {
-        calls.append("react \(kind)")
+    var hints: [MessageHint?] = []
+    func react(_ chat: ChatTarget, guid: String, part: Int, kind: String, emoji: String?, remove: Bool, hint: MessageHint?) throws {
+        calls.append("react \(kind)"); hints.append(hint)
         let k = Int64(Reactions.kinds.firstIndex(of: kind)!)
         try fixture.message(chat.guid, .init(text: "reacted", fromMe: true, assocGUID: "p:\(part)/\(guid)", assocType: (remove ? 3000 : 2000) + k))
     }
-    func reply(_ chat: ChatTarget, guid: String, part: Int, text: String) throws {
-        calls.append("reply")
+    func reply(_ chat: ChatTarget, guid: String, part: Int, text: String, hint: MessageHint?) throws {
+        calls.append("reply"); hints.append(hint)
         try fixture.message(chat.guid, .init(text: text, fromMe: true, threadGUID: guid, threadPart: "\(part):0:1"))
     }
-    func edit(_ chat: ChatTarget, guid: String, part: Int, text: String) throws {
+    func edit(_ chat: ChatTarget, guid: String, part: Int, text: String, hint: MessageHint?) throws {
         calls.append("edit")
         _ = try fixture.db.query("UPDATE message SET text = ?, date_edited = ? WHERE guid = ?", [.text(text), .int(AppleTime.nowChatDB), .text(guid)])
     }
-    func unsend(_ chat: ChatTarget, guid: String, part: Int) throws {
+    func unsend(_ chat: ChatTarget, guid: String, part: Int, hint: MessageHint?) throws {
         calls.append("unsend")
         _ = try fixture.db.query("UPDATE message SET message_summary_info = ? WHERE guid = ?", [.blob(SummaryInfo.encode(retracted: [part])), .text(guid)])
     }
-    func markRead(_ chat: ChatTarget) throws {
-        calls.append("markRead")
+    var latest: String?
+    func markRead(_ chat: ChatTarget, latest: String?) throws {
+        calls.append("markRead"); self.latest = latest
         _ = try fixture.db.query("UPDATE message SET is_read = 1 WHERE ROWID IN (SELECT message_id FROM chat_message_join WHERE chat_id = (SELECT ROWID FROM chat WHERE guid = ?))", [.text(chat.guid)])
     }
     func setTyping(_ chat: ChatTarget, on: Bool) throws { calls.append("typing \(on)") }
@@ -61,7 +63,7 @@ final class FakeRich: RichActions {
     }
     /// Messages fetching the file: it lands in Attachments and the row turns to state 5, or 6.
     var downloadFails = false
-    func download(_ chat: ChatTarget, guid: String, part: Int, name: String?) throws {
+    func download(_ chat: ChatTarget, guid: String, part: Int, name: String?, hint: MessageHint?) throws {
         calls.append("download \(part) \(name ?? "")")
         let aguid = try fixture.db.query("""
             SELECT a.guid FROM attachment a JOIN message_attachment_join j ON j.attachment_id = a.ROWID JOIN message m ON m.ROWID = j.message_id
@@ -207,6 +209,37 @@ final class WriteTests: XCTestCase {
 
         XCTAssertEqual(try w.setTyping(chat: c.adaChat, on: true)["state"]?.string, "best_effort")
         XCTAssertEqual(rich.calls, ["react love", "reply", "edit", "unsend", "markRead", "typing true"])
+    }
+
+    func testRichActionsTellTheAgentWhatAPhotoLooksLike() throws {
+        // Messages' link scrolls to a photo without selecting it: the agent finds the bubble by
+        // its time, side and kind, and which of the minute's photos it is.
+        let f = try Fixture()
+        let c = try f.standardCast()
+        let minute = Calendar.current.dateInterval(of: .minute, for: Date().addingTimeInterval(-3600))!.start
+        let first = try f.message(c.adaChat, .init(text: "look", sender: c.ada, date: AppleTime.chatDBValue(from: minute.addingTimeInterval(5))))
+        try f.attach(first.rowid, guid: "A-1", name: "one.png", mime: "image/png", uti: "public.png", data: Fixture.fakeJPEG("1"))
+        let second = try f.message(c.adaChat, .init(sender: c.ada, date: AppleTime.chatDBValue(from: minute.addingTimeInterval(20))))
+        try f.attach(second.rowid, guid: "A-2", name: "two.png", mime: "image/png", uti: "public.png", data: Fixture.fakeJPEG("2"))
+        _ = try f.message(c.adaChat, .init(text: "mine", fromMe: true, date: AppleTime.chatDBValue(from: minute.addingTimeInterval(30))))
+        let rich = FakeRich(f)
+        let w = writes(f, startAgent(f, sender: FakeSender(f), rich: rich))
+        let photoPart = try XCTUnwrap(try f.store().message(guid: second.guid)?["parts"]?.array?.first { $0["kind"]?.string == "attachment" }?["index"]?.int)
+        _ = try w.reply(chat: c.adaChat, guid: second.guid, part: Int(photoPart), text: "nice", clientID: "h-1")
+        let hint = try XCTUnwrap(rich.hints.last ?? nil)
+        XCTAssertTrue(hint.attachment)
+        XCTAssertEqual(hint.fromMe, false)
+        XCTAssertEqual(hint.name, "two.png")
+        XCTAssertEqual(hint.ordinal, 1)
+        XCTAssertEqual(hint.count, 2)
+        XCTAssertEqual(hint.date.map { Int($0.timeIntervalSince1970) }, Int(minute.addingTimeInterval(20).timeIntervalSince1970))
+        // A text part says so.
+        _ = try w.react(chat: c.adaChat, guid: first.guid, part: 0, kind: "like", emoji: nil, remove: false, clientID: "h-2")
+        let text = try XCTUnwrap(rich.hints.last ?? nil)
+        XCTAssertFalse(text.attachment)
+        // markRead names the chat's newest message, for when the chat's link opens a New Message.
+        _ = try w.markRead(chat: c.adaChat, clientID: "h-3")
+        XCTAssertNotNil(rich.latest)
     }
 
     func testAttachmentDownloadConfirmsTheFile() throws {

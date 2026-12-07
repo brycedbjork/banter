@@ -158,11 +158,15 @@ public protocol MessageSender {
 /// private-API helper in a Messages VM can fill them in.
 public protocol RichActions: AnyObject {
     var isBuilt: Bool { get }
-    func react(_ chat: ChatTarget, guid: String, part: Int, kind: String, emoji: String?, remove: Bool) throws
-    func reply(_ chat: ChatTarget, guid: String, part: Int, text: String) throws
-    func edit(_ chat: ChatTarget, guid: String, part: Int, text: String) throws
-    func unsend(_ chat: ChatTarget, guid: String, part: Int) throws
-    func markRead(_ chat: ChatTarget) throws
+    /// `hint` says what the message looks like in the transcript, for bubbles Messages scrolls to
+    /// but doesn't select (photos and other attachments).
+    func react(_ chat: ChatTarget, guid: String, part: Int, kind: String, emoji: String?, remove: Bool, hint: MessageHint?) throws
+    func reply(_ chat: ChatTarget, guid: String, part: Int, text: String, hint: MessageHint?) throws
+    func edit(_ chat: ChatTarget, guid: String, part: Int, text: String, hint: MessageHint?) throws
+    func unsend(_ chat: ChatTarget, guid: String, part: Int, hint: MessageHint?) throws
+    /// `latest`: the chat's newest message, whose link selects the conversation when the chat's
+    /// own link doesn't.
+    func markRead(_ chat: ChatTarget, latest: String?) throws
     func setTyping(_ chat: ChatTarget, on: Bool) throws
     /// Whether the chat open in Messages shows the other side typing; nil if unknown.
     func typingStatus() -> (chat: String?, active: Bool)?
@@ -171,7 +175,59 @@ public protocol RichActions: AnyObject {
     func compose(to handles: [String], text: String, allowSMS: Bool, dryRun: Bool) throws -> ComposeOutcome
     /// Has Messages download an attachment it hasn't yet: part `part` of message `guid`, a file
     /// Messages names `name`.
-    func download(_ chat: ChatTarget, guid: String, part: Int, name: String?) throws
+    func download(_ chat: ChatTarget, guid: String, part: Int, name: String?, hint: MessageHint?) throws
+}
+
+public extension RichActions {
+    func react(_ chat: ChatTarget, guid: String, part: Int, kind: String, emoji: String?, remove: Bool) throws {
+        try react(chat, guid: guid, part: part, kind: kind, emoji: emoji, remove: remove, hint: nil)
+    }
+    func reply(_ chat: ChatTarget, guid: String, part: Int, text: String) throws { try reply(chat, guid: guid, part: part, text: text, hint: nil) }
+    func edit(_ chat: ChatTarget, guid: String, part: Int, text: String) throws { try edit(chat, guid: guid, part: part, text: text, hint: nil) }
+    func unsend(_ chat: ChatTarget, guid: String, part: Int) throws { try unsend(chat, guid: guid, part: part, hint: nil) }
+    func markRead(_ chat: ChatTarget) throws { try markRead(chat, latest: nil) }
+    func download(_ chat: ChatTarget, guid: String, part: Int, name: String?) throws {
+        try download(chat, guid: guid, part: part, name: name, hint: nil)
+    }
+}
+
+/// What serve knows of a message part from chat.db, so the agent can find its bubble when
+/// Messages' link scrolls to it without selecting it (on macOS 26.7 it selects text bubbles only).
+/// Never logged: the name is matched against bubble labels in memory.
+public struct MessageHint: Equatable {
+    public var date: Date?
+    public var fromMe: Bool?
+    /// The part is a photo, video or other file rather than text.
+    public var attachment: Bool
+    /// The attachment's file name, as Messages shows it until the file is downloaded.
+    public var name: String?
+    /// Which of the `count` parts of this kind, on this side of the chat, sent in the same local
+    /// minute (the transcript shows only the minute), this one is, oldest first.
+    public var ordinal: Int?
+    public var count: Int?
+
+    public init(date: Date? = nil, fromMe: Bool? = nil, attachment: Bool = false, name: String? = nil, ordinal: Int? = nil, count: Int? = nil) {
+        self.date = date; self.fromMe = fromMe; self.attachment = attachment; self.name = name; self.ordinal = ordinal; self.count = count
+    }
+
+    public var json: JSON {
+        var o: [(String, JSON)] = [("attachment", .bool(attachment))]
+        if let date { o.append(("date", .double(date.timeIntervalSince1970))) }
+        if let fromMe { o.append(("from_me", .bool(fromMe))) }
+        if let name { o.append(("name", .string(name))) }
+        if let ordinal, let count { o.append(("ordinal", .int(Int64(ordinal)))); o.append(("count", .int(Int64(count)))) }
+        return .object(o)
+    }
+
+    public init?(json: JSON?) {
+        guard let j = json, j.object != nil else { return nil }
+        date = j["date"]?.double.map { Date(timeIntervalSince1970: $0) }
+        fromMe = j["from_me"]?.bool
+        attachment = j["attachment"]?.bool ?? false
+        name = j["name"]?.string
+        ordinal = j["ordinal"]?.int.map(Int.init)
+        count = j["count"]?.int.map(Int.init)
+    }
 }
 
 /// What the New Message showed: the service Messages would send on, and how many recipients the
@@ -189,15 +245,15 @@ public final class NotBuiltRichActions: RichActions {
     public init() {}
     public var isBuilt: Bool { false }
     func no() -> BanterError { BanterError("unavailable", "rich actions aren't built into this banterd", reason: "not_built") }
-    public func react(_ chat: ChatTarget, guid: String, part: Int, kind: String, emoji: String?, remove: Bool) throws { throw no() }
-    public func reply(_ chat: ChatTarget, guid: String, part: Int, text: String) throws { throw no() }
-    public func edit(_ chat: ChatTarget, guid: String, part: Int, text: String) throws { throw no() }
-    public func unsend(_ chat: ChatTarget, guid: String, part: Int) throws { throw no() }
-    public func markRead(_ chat: ChatTarget) throws { throw no() }
+    public func react(_ chat: ChatTarget, guid: String, part: Int, kind: String, emoji: String?, remove: Bool, hint: MessageHint?) throws { throw no() }
+    public func reply(_ chat: ChatTarget, guid: String, part: Int, text: String, hint: MessageHint?) throws { throw no() }
+    public func edit(_ chat: ChatTarget, guid: String, part: Int, text: String, hint: MessageHint?) throws { throw no() }
+    public func unsend(_ chat: ChatTarget, guid: String, part: Int, hint: MessageHint?) throws { throw no() }
+    public func markRead(_ chat: ChatTarget, latest: String?) throws { throw no() }
     public func setTyping(_ chat: ChatTarget, on: Bool) throws { throw no() }
     public func typingStatus() -> (chat: String?, active: Bool)? { nil }
     public func compose(to handles: [String], text: String, allowSMS: Bool, dryRun: Bool) throws -> ComposeOutcome { throw no() }
-    public func download(_ chat: ChatTarget, guid: String, part: Int, name: String?) throws { throw no() }
+    public func download(_ chat: ChatTarget, guid: String, part: Int, name: String?, hint: MessageHint?) throws { throw no() }
 }
 
 // MARK: - The Accessibility route, against an abstract Messages UI
@@ -213,10 +269,7 @@ public enum MessagesLink: Equatable {
     public var url: String {
         if case .compose(let handles) = self {
             // Percent-encoded by hand: a literal + would come through as a space.
-            var allowed = CharacterSet.alphanumerics
-            allowed.insert(charactersIn: "@._-")
-            let list = handles.map { $0.addingPercentEncoding(withAllowedCharacters: allowed) ?? "" }.joined(separator: ",")
-            return "imessage://open?addresses=" + list
+            return "imessage://open?addresses=" + handles.map(Self.encoded).joined(separator: ",")
         }
         var c = URLComponents()
         c.scheme = "imessage"
@@ -228,12 +281,32 @@ public enum MessagesLink: Equatable {
             if t.isGroup {
                 c.queryItems = [URLQueryItem(name: "groupid", value: t.identifier)]
             } else {
-                c.queryItems = [URLQueryItem(name: "address", value: t.handles.first ?? t.identifier)]
+                // By hand, as for compose: a literal + comes through as a space, and Messages then
+                // starts a New Message to that number instead of showing the conversation.
+                return "imessage:open?address=" + Self.encoded(t.handles.first ?? t.identifier)
             }
         case .compose:
             break
         }
         return c.url?.absoluteString ?? "imessage://open"
+    }
+
+    static func encoded(_ handle: String) -> String {
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "@._-")
+        return handle.addingPercentEncoding(withAllowedCharacters: allowed) ?? ""
+    }
+}
+
+/// A bubble in the transcript's view: its label, how far its middle sits below the middle of the
+/// transcript (negative: above), and whether it's on the trailing side (sent).
+public struct BubbleInView<Element> {
+    public var element: Element
+    public var label: String
+    public var offset: Double
+    public var trailing: Bool
+    public init(element: Element, label: String, offset: Double, trailing: Bool) {
+        self.element = element; self.label = label; self.offset = offset; self.trailing = trailing
     }
 }
 
@@ -264,8 +337,13 @@ public protocol MessagesUI: AnyObject {
     func placeholder(_ el: Element) -> String
     func setValue(_ el: Element, _ s: String) throws
     func pressReturn(in el: Element) throws
+    /// The selected conversation's actions. Messages' list has only the rows on screen; for a
+    /// selected row scrolled out of view Accessibility answers a stand-in with no actions, so the
+    /// list is paged until the row is in view.
     func selectedConversationActions() throws -> [String]
     func performOnSelectedConversation(action: String) throws
+    /// Scrolls the conversation list back to where it was before `selectedConversationActions`.
+    func restoreConversationList()
     func cancelOverlays()
     func transcriptShowsTyping() -> Bool?
     func selectedChatTitle() -> String?
@@ -285,6 +363,8 @@ public protocol MessagesUI: AnyObject {
     func transcriptBubbles(naming name: String) -> [Element]
     /// The button that dismisses an open alert showing one of these titles, if one is open.
     func alertButton(showing titles: [String]) -> Element?
+    /// The transcript's bubbles in view, top to bottom.
+    func bubblesInView() -> [BubbleInView<Element>]
 }
 
 /// Localized action titles, read from ChatKit on the Mac; English defaults elsewhere.
@@ -299,6 +379,14 @@ public struct MessagesStrings {
     public var newMessage = "New Message"
     /// The alert Messages shows when a click on an attachment can't download it.
     public var downloadFailed = ["Unable to download Item", "Unable to download Image", "Unable to download Video"]
+    /// What a bubble's label says for a photo, video or other file: "Maya, Includes picture, 4:51 PM",
+    /// or "Maya, Image attached, IMG_0001.HEIC, Image, 4:51 PM" before it's downloaded.
+    public var attachmentLabels = ["Includes picture", "Includes video", "Image", "Video", "Photo", "Live Photo", "Audio message", "Sticker"]
+    /// "%@ attached", after the %@.
+    public var attachedSuffix = " attached"
+    /// The small copy of the original Messages shows above each reply: "Maya, Reply Preview,
+    /// Includes picture, 4:51 PM". Never the message itself.
+    public var replyPreview = "Reply Preview"
     public var to = "To:"
     /// The composer's placeholder names the service a New Message would go out on.
     public var servicePlaceholders: [String: String] = [
@@ -320,10 +408,20 @@ public final class UIRichActions<UI: MessagesUI>: RichActions {
     /// The chat agent last opened, and the title Messages showed for it, so typing is only
     /// reported for the chat banter is looking at.
     var lastOpened: (guid: String, title: String?)?
+    /// How Messages labels a bubble's time: the Mac's short time style ("4:51 PM", "16:51").
+    let timeLabel: (Date) -> String
 
-    public init(ui: UI, strings: MessagesStrings = MessagesStrings()) {
+    public init(ui: UI, strings: MessagesStrings = MessagesStrings(), timeLabel: ((Date) -> String)? = nil) {
         self.ui = ui
         self.strings = strings
+        self.timeLabel = timeLabel ?? { date in
+            let f = DateFormatter()
+            f.locale = .autoupdatingCurrent
+            f.timeZone = .autoupdatingCurrent
+            f.dateStyle = .none
+            f.timeStyle = .short
+            return f.string(from: date)
+        }
     }
 
     public var isBuilt: Bool { true }
@@ -399,19 +497,30 @@ extension UIRichActions {
         return t.isEmpty ? "none" : t.prefix(24).joined(separator: ", ")
     }
 
-    /// Opens the message and returns its bubble, keeping the chat's draft as it was.
-    func openChat(_ chat: ChatTarget) throws {
+    /// Opens the chat. Answers false, having deleted it, when Messages started a New Message
+    /// instead of showing the conversation (it does for an address it doesn't match to one).
+    @discardableResult
+    func openChat(_ chat: ChatTarget) throws -> Bool {
+        let composing = ui.newMessageIsOpen()
         try ui.open(.chat(chat))
         ui.sleep(0.3)
+        if !composing, ui.newMessageIsOpen() {
+            discardCompose()
+            lastOpened = nil
+            return false
+        }
         lastOpened = (chat.guid, ui.selectedChatTitle())
+        return true
     }
 
-    func withMessage<T>(_ chat: ChatTarget, guid: String, part: Int, _ body: (UI.Element) throws -> T) throws -> T {
-        try step("open the chat") { try openChat(chat) }
-        let field = try? ui.bodyField(timeout: 1.5)
+    /// Opens the chat and returns the message's bubble, keeping the chat's draft as it was.
+    func withMessage<T>(_ chat: ChatTarget, guid: String, part: Int, hint: MessageHint?, _ body: (UI.Element) throws -> T) throws -> T {
+        // A New Message in place of the chat is deleted; the message link below shows the chat.
+        let shown = try step("open the chat") { try openChat(chat) }
+        let field = shown ? try? ui.bodyField(timeout: 1.5) : nil
         let draft = field.map { ui.value($0) }
         try step("open the message link") { try ui.open(.message(guid: guid, part: part)) }
-        let cell = try step("find the selected bubble") { try ui.selectedMessageCell(timeout: 2) }
+        let cell = try step("find the selected bubble") { try linkedBubble(hint) }
         let result = try body(cell)
         if let draft, let f = try? ui.bodyField(timeout: 1), ui.value(f) != draft {
             try? ui.setValue(f, draft)
@@ -419,12 +528,78 @@ extension UIRichActions {
         return result
     }
 
-    public func react(_ chat: ChatTarget, guid: String, part: Int, kind: String, emoji: String?, remove: Bool) throws {
+    static func normalized(_ s: String) -> String {
+        var t = s
+        for c in ["\u{200E}", "\u{200F}", "\u{202A}", "\u{202C}"] { t = t.replacingOccurrences(of: c, with: "") }
+        for c in ["\u{202F}", "\u{00A0}"] { t = t.replacingOccurrences(of: c, with: " ") }
+        return t.trimmingCharacters(in: .whitespaces).lowercased()
+    }
+
+    /// A bubble label's comma-separated pieces: "Maya, Includes picture, 4:51 PM".
+    static func pieces(_ label: String) -> [String] { label.components(separatedBy: ", ").map(normalized) }
+
+    func isAttachment(_ label: String, name: String?) -> Bool {
+        if let name, !name.isEmpty, label.contains(name) { return true }
+        let marks = Set(strings.attachmentLabels.map(Self.normalized))
+        let suffix = Self.normalized(strings.attachedSuffix)
+        return Self.pieces(label).contains { marks.contains($0) || (!suffix.isEmpty && $0.hasSuffix(" " + suffix)) }
+    }
+
+    /// Whether a bubble's label agrees with what serve knows: the time it shows, and for an
+    /// attachment that it shows one.
+    func fits(_ label: String, _ hint: MessageHint) -> Bool {
+        let pieces = Self.pieces(label)
+        if pieces.contains(Self.normalized(strings.replyPreview)) { return false }
+        if let date = hint.date, !pieces.contains(Self.normalized(timeLabel(date))) { return false }
+        return !hint.attachment || isAttachment(label, name: hint.name)
+    }
+
+    enum Pick { case one(UI.Element), many(Int), none }
+
+    /// The bubble a message link scrolled to but didn't select. Messages puts the linked message in
+    /// the middle of the transcript (unless the chat can't scroll that far), so among the bubbles
+    /// on its side that show its time and kind: the only one; else the `ordinal`th when all the
+    /// minute's are in view; else the one in the middle, if it clearly is.
+    func pickInView(_ hint: MessageHint) -> Pick {
+        var c = ui.bubblesInView().filter { fits($0.label, hint) }
+        if let fromMe = hint.fromMe { c = c.filter { $0.trailing == fromMe } }
+        if c.isEmpty { return .none }
+        if c.count == 1 { return .one(c[0].element) }
+        if let n = hint.count, let i = hint.ordinal, c.count == n, i >= 0, i < n { return .one(c[i].element) }
+        let byDistance = c.sorted { abs($0.offset) < abs($1.offset) }
+        let near = abs(byDistance[0].offset), next = abs(byDistance[1].offset)
+        if near <= 60, next - near >= 40 { return .one(byDistance[0].element) }
+        return .many(c.count)
+    }
+
+    /// After a message link: the bubble Messages selected (it does for text), or for a part it
+    /// doesn't select (a photo, a file), the one `hint` points to.
+    func linkedBubble(_ hint: MessageHint?) throws -> UI.Element {
+        // A text bubble selected by an earlier link stays selected for a couple of seconds: for an
+        // attachment, only take a selection that shows one.
+        let wait: TimeInterval = hint?.attachment == true ? 0.6 : 2
+        if let cell = try? ui.selectedMessageCell(timeout: wait), hint.map({ !$0.attachment || isAttachment(ui.label(cell), name: $0.name) }) ?? true {
+            return cell
+        }
+        guard let hint else { return try ui.selectedMessageCell(timeout: 0) }
+        var last = Pick.none
+        for _ in 0..<8 {
+            last = pickInView(hint)
+            if case .one(let el) = last { return el }
+            ui.sleep(0.2)
+        }
+        if case .many(let n) = last {
+            throw fail(at: "find the linked bubble", "Messages selected no bubble, and \(n) in view look like the message")
+        }
+        throw fail(at: "find the linked bubble", "Messages selected no bubble, and none in view looks like the message")
+    }
+
+    public func react(_ chat: ChatTarget, guid: String, part: Int, kind: String, emoji: String?, remove: Bool, hint: MessageHint?) throws {
         guard Reactions.kinds.contains(kind), kind != "sticker" else {
             throw BanterError("bad_request", "can't send a \(kind) reaction")
         }
         try serialized {
-            try withMessage(chat, guid: guid, part: part) { cell in
+            try withMessage(chat, guid: guid, part: part, hint: hint) { cell in
                 if kind != "emoji", !remove, let title = strings.directTapback[kind], let a = action(cell, titled: [title]) {
                     try step("perform \(Self.title(ofAction: a))") { try ui.perform(cell, action: a) }
                     return
@@ -450,10 +625,10 @@ extension UIRichActions {
         }
     }
 
-    public func reply(_ chat: ChatTarget, guid: String, part: Int, text: String) throws {
+    public func reply(_ chat: ChatTarget, guid: String, part: Int, text: String, hint: MessageHint?) throws {
         guard !text.isEmpty else { throw BanterError.bad("empty reply") }
         try serialized {
-            try withMessage(chat, guid: guid, part: part) { cell in
+            try withMessage(chat, guid: guid, part: part, hint: hint) { cell in
                 // The bubble's own Reply action opened the reply view before macOS 26.7; there,
                 // performed in the background, it does nothing, and the bubble's context menu
                 // item "Reply…" opens it. Try the action, then the menu.
@@ -504,10 +679,10 @@ extension UIRichActions {
         }
     }
 
-    public func edit(_ chat: ChatTarget, guid: String, part: Int, text: String) throws {
+    public func edit(_ chat: ChatTarget, guid: String, part: Int, text: String, hint: MessageHint?) throws {
         guard !text.isEmpty else { throw BanterError.bad("empty edit") }
         try serialized {
-            try withMessage(chat, guid: guid, part: part) { cell in
+            try withMessage(chat, guid: guid, part: part, hint: hint) { cell in
                 if let a = action(cell, titled: [strings.edit]) {
                     try step("perform \(Self.title(ofAction: a))") { try ui.perform(cell, action: a) }
                 } else {
@@ -524,9 +699,9 @@ extension UIRichActions {
         }
     }
 
-    public func unsend(_ chat: ChatTarget, guid: String, part: Int) throws {
+    public func unsend(_ chat: ChatTarget, guid: String, part: Int, hint: MessageHint?) throws {
         try serialized {
-            try withMessage(chat, guid: guid, part: part) { cell in
+            try withMessage(chat, guid: guid, part: part, hint: hint) { cell in
                 guard let a = action(cell, titled: [strings.undoSend]) else {
                     throw BanterError("refused", "Messages doesn't offer Undo Send for this message")
                 }
@@ -535,10 +710,24 @@ extension UIRichActions {
         }
     }
 
-    public func markRead(_ chat: ChatTarget) throws {
+    public func markRead(_ chat: ChatTarget, latest: String?) throws {
         try serialized {
-            try step("open the chat") { try openChat(chat) }
-            let actions = try step("find the selected conversation") { try ui.selectedConversationActions() }
+            if try !step("open the chat", { try openChat(chat) }) {
+                // Messages started a New Message for the chat's address (deleted again): its newest
+                // message's link shows the conversation instead.
+                guard let latest else { throw fail(at: "open the chat", "Messages opened a New Message instead of the conversation") }
+                try step("open the newest message's link") { try ui.open(.message(guid: latest, part: 0)) }
+                ui.sleep(0.3)
+                lastOpened = (chat.guid, ui.selectedChatTitle())
+            }
+            defer { ui.restoreConversationList() }
+            // The row can be mid-update right after the open (no actions for a moment): look again.
+            var actions: [String] = []
+            for attempt in 0..<6 {
+                actions = try step("find the selected conversation") { try ui.selectedConversationActions() }
+                if Self.match(actions, [strings.markAsRead, strings.markAsUnread]) != nil || attempt == 5 { break }
+                ui.sleep(0.25)
+            }
             if let a = Self.match(actions, [strings.markAsRead]) {
                 try step("perform \(Self.title(ofAction: a))") { try ui.performOnSelectedConversation(action: a) }
             } else if Self.match(actions, [strings.markAsUnread]) != nil {
@@ -554,7 +743,9 @@ extension UIRichActions {
     /// A draft already in the field is never touched.
     public func setTyping(_ chat: ChatTarget, on: Bool) throws {
         try serialized {
-            try step("open the chat") { try openChat(chat) }
+            guard try step("open the chat", { try openChat(chat) }) else {
+                throw fail(at: "open the chat", "Messages opened a New Message instead of the conversation")
+            }
             let field = try step("find the message field") { try ui.bodyField(timeout: 1.5) }
             let current = ui.value(field)
             if on {
@@ -643,7 +834,7 @@ extension UIRichActions {
     /// the message, find the bubble that still names the file, press it, and watch for the alert
     /// Messages shows when it can't, which is dismissed and reported. serve confirms the file in
     /// chat.db. The chat's draft is kept, as for every action.
-    public func download(_ chat: ChatTarget, guid: String, part: Int, name: String?) throws {
+    public func download(_ chat: ChatTarget, guid: String, part: Int, name: String?, hint: MessageHint?) throws {
         let name = name?.trimmingCharacters(in: .whitespaces) ?? ""
         try serialized {
             try step("open the chat") { try openChat(chat) }
@@ -663,6 +854,7 @@ extension UIRichActions {
                 } else if !name.isEmpty {
                     bubble = ui.transcriptBubbles(naming: name).first
                 }
+                if bubble == nil, let hint, case .one(let el) = pickInView(hint) { bubble = el }
                 if bubble != nil || waited >= 2 { break }
                 ui.sleep(0.1)
                 waited += 0.1

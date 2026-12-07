@@ -82,6 +82,11 @@ Backend::Backend(const Config &config, QObject *parent)
     m_cache = new Cache(config.cacheDirectory, config.cacheCapBytes, this);
     m_connection = new Connection(config.argv(), this);
     m_notifier = new Notifier(this);
+    // Mark-as-read is retried by itself, never shown as unsent: failed ones an
+    // earlier version kept are dropped.
+    for (const OutboxItem &item : m_store->outbox())
+        if (item.method == "chat.markRead" && item.state == "failed")
+            m_store->removeOutbox(item.clientId);
     m_chatModel = new RowsModel({"key", "guid", "name", "preview", "sms", "time", "unread", "photo1", "photo2",
                                  "glyph", "typing", "pinned", "isGroup", "service"},
                                 this);
@@ -978,10 +983,11 @@ QString Backend::typingName() const {
     return firstName(chat.value("name").toString());
 }
 
+// A mark-as-read isn't something waiting to send: it's left out of these.
 int Backend::queuedCount() const {
     int count = 0;
     for (const OutboxItem &item : m_store->outbox())
-        if (item.state != "failed")
+        if (item.state != "failed" && item.method != "chat.markRead")
             ++count;
     return count;
 }
@@ -989,7 +995,7 @@ int Backend::queuedCount() const {
 int Backend::heldCount() const {
     int count = 0;
     for (const OutboxItem &item : m_store->outbox())
-        if (item.state == "held")
+        if (item.state == "held" && item.method != "chat.markRead")
             ++count;
     return count;
 }
@@ -1039,6 +1045,7 @@ void Backend::setCurrentChat(const QString &guid) {
         return;
     m_notifier->dismiss(guid);
     m_autoDownloaded.remove(guid);
+    m_markReadFailures.remove(guid); // opening a chat earns its mark-as-read fresh tries
     if (m_windowActive && m_store->chat(guid).value("unread").toInt() > 0)
         markRead(guid);
 }
@@ -1134,7 +1141,10 @@ void Backend::pump() {
         const QString key = capabilityKey(item.method, item.chat);
         const QString state = capability(key);
         if (refuses(key)) {
-            m_store->updateOutbox(item.clientId, "failed", explainCapability(key));
+            if (item.method == "chat.markRead")
+                m_store->removeOutbox(item.clientId); // owed again on the next opening
+            else
+                m_store->updateOutbox(item.clientId, "failed", explainCapability(key));
             continue;
         }
         // `unknown` means banterd will try and confirm against chat.db.
@@ -1210,6 +1220,17 @@ void Backend::finishWrite(const QString &clientId, const QJsonValue &result, con
         QTimer::singleShot(0, this, &Backend::pump);
         return;
     }
+    if (!error.isNull() && item.method == "chat.markRead" && error.kind != "disconnected" && error.kind != "timeout"
+        && error.kind != "unavailable") {
+        // Never a "Not sent" or a notice: the badge stays, and it's tried again
+        // while the chat is open (below, and on the next message or activation).
+        m_store->removeOutbox(clientId);
+        const int failures = ++m_markReadFailures[item.chat];
+        if (failures < MarkReadTries)
+            QTimer::singleShot(MarkReadRetryMs, this, [this, chat = item.chat] { retryMarkRead(chat); });
+        QTimer::singleShot(0, this, &Backend::pump);
+        return;
+    }
     if (error.isNull()) {
         const QJsonObject message = result.toObject().value("message").toObject();
         if (!message.isEmpty()) {
@@ -1238,6 +1259,7 @@ void Backend::finishWrite(const QString &clientId, const QJsonValue &result, con
             }
         }
         if (item.method == "chat.markRead") {
+            m_markReadFailures.remove(item.chat);
             const QJsonObject answered = result.toObject().value("chat").toObject();
             QJsonObject chat = answered.isEmpty() ? m_store->chat(item.chat) : answered;
             if (!chat.isEmpty() && chat.value("unread").toInt() != 0) {
@@ -1274,7 +1296,12 @@ void Backend::finishWrite(const QString &clientId, const QJsonValue &result, con
         m_matched.remove(clientId);
         m_store->updateOutbox(clientId, "failed", error.message.isEmpty() ? error.kind : error.message);
     }
-    if (item.method != "chat.markRead" && item.method != "send.text" && !error.isNull()
+    // Writes with a row of their own (a send, a reply, a file, a new chat) say
+    // what went wrong under it, once; the others (a tapback, an edit, an
+    // unsend) as a notice.
+    const bool ownRow = item.method == "send.text" || item.method == "reply" || item.method == "send.file"
+        || item.method == "chat.create";
+    if (!ownRow && item.method != "chat.markRead" && !error.isNull()
         && error.kind != "disconnected" && error.kind != "timeout" && error.kind != "unavailable")
         setNotice(m_store->outboxItem(clientId).error);
     QTimer::singleShot(0, this, &Backend::pump);
@@ -1349,11 +1376,20 @@ QString Backend::unsend(const QString &guid, int part) {
     return enqueue("unsend", m_store->message(guid).value("chat").toString(), {{"guid", guid}, {"part", part}});
 }
 
+void Backend::retryMarkRead(const QString &chat) {
+    if (chat == m_currentChat && m_windowActive && m_store->chat(chat).value("unread").toInt() > 0)
+        markRead(chat);
+}
+
 QString Backend::markRead(const QString &chat) {
     if (chat.isEmpty())
         return {};
     if (refuses("chat.markRead"))
         return explainCapability("chat.markRead");
+    // Bounded: after MarkReadTries failures in a row it waits for the chat to
+    // be opened again.
+    if (m_markReadFailures.value(chat) >= MarkReadTries)
+        return {};
     // One owed mark-as-read per chat is enough.
     for (const OutboxItem &item : m_store->outbox(chat))
         if (item.method == "chat.markRead" && item.state != "sending")
@@ -2086,6 +2122,7 @@ void Backend::onNotificationAction(const QString &chat, const QString &guid, con
     } else if (key == "like") {
         react(guid, 0, "like");
     } else if (key == "read") {
+        m_markReadFailures.remove(chat); // asked for by hand: tried again
         markRead(chat);
     }
 }

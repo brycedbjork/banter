@@ -245,14 +245,14 @@ final class ComposingRich: RichActions {
     var refuse: BanterError?
     init(_ f: Fixture) { fixture = f }
     var isBuilt: Bool { true }
-    func react(_ chat: ChatTarget, guid: String, part: Int, kind: String, emoji: String?, remove: Bool) throws {}
-    func reply(_ chat: ChatTarget, guid: String, part: Int, text: String) throws {}
-    func edit(_ chat: ChatTarget, guid: String, part: Int, text: String) throws {}
-    func unsend(_ chat: ChatTarget, guid: String, part: Int) throws {}
-    func markRead(_ chat: ChatTarget) throws {}
+    func react(_ chat: ChatTarget, guid: String, part: Int, kind: String, emoji: String?, remove: Bool, hint: MessageHint?) throws {}
+    func reply(_ chat: ChatTarget, guid: String, part: Int, text: String, hint: MessageHint?) throws {}
+    func edit(_ chat: ChatTarget, guid: String, part: Int, text: String, hint: MessageHint?) throws {}
+    func unsend(_ chat: ChatTarget, guid: String, part: Int, hint: MessageHint?) throws {}
+    func markRead(_ chat: ChatTarget, latest: String?) throws {}
     func setTyping(_ chat: ChatTarget, on: Bool) throws {}
     func typingStatus() -> (chat: String?, active: Bool)? { nil }
-    func download(_ chat: ChatTarget, guid: String, part: Int, name: String?) throws {}
+    func download(_ chat: ChatTarget, guid: String, part: Int, name: String?, hint: MessageHint?) throws {}
     func compose(to handles: [String], text: String, allowSMS: Bool, dryRun: Bool) throws -> ComposeOutcome {
         allowedSMS.append(allowSMS)
         if let refuse { throw refuse }

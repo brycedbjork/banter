@@ -375,12 +375,59 @@ public final class AXMessagesUI: MessagesUI {
         up?.postToPid(pid)
     }
 
+    func frame(_ el: AXUIElement) -> CGRect? {
+        guard let v: AXValue = attr(el, "AXFrame") else { return nil }
+        var r = CGRect.zero
+        return AXValueGetValue(v, .cgRect, &r) ? r : nil
+    }
+
+    /// Pages the conversation list has been scrolled to bring the selected row into view
+    /// (positive: down), so `restoreConversationList` can scroll it back.
+    var pagedConversations = 0
+
+    /// The selected conversation's row, in view. The list holds only the rows on screen; for a
+    /// selected row scrolled out of view, AXSelectedChildren answers a stand-in that isn't one of
+    /// them and offers no actions: placed just below the list when the row is below, with an
+    /// infinite frame when it's above, though not always. So the list is paged toward it, a page
+    /// at a time, and the other way if 5 pages don't bring it.
     func selectedConversation() throws -> AXUIElement {
-        try poll(1.5, "the selected conversation") {
-            guard let w = try? mainWindow(), let list = find(w, { identifier($0) == "ConversationList" }) else { return nil }
-            let selected: [AXUIElement]? = attr(list, kAXSelectedChildrenAttribute)
-            return selected?.first ?? children(list).first { isSelected($0) }
+        let list = try poll(1.5, "the conversation list") { () -> AXUIElement? in
+            guard let w = try? mainWindow() else { return nil }
+            return find(w) { identifier($0) == "ConversationList" }
         }
+        func inView() -> AXUIElement? {
+            let rows = children(list)
+            if let row = rows.first(where: { isSelected($0) }) { return row }
+            let selected: [AXUIElement]? = attr(list, kAXSelectedChildrenAttribute)
+            if let s = selected?.first, rows.contains(where: { CFEqual($0, s) }) { return s }
+            return nil
+        }
+        if let row = try? poll(0.5, "the selected conversation", inView) { return row }
+        let selected: [AXUIElement]? = attr(list, kAXSelectedChildrenAttribute)
+        guard let standIn = selected?.first else { throw BanterError("internal", "Messages UI: no conversation is selected") }
+        let y = frame(standIn)?.midY ?? .infinity
+        let above = !y.isFinite || y < (frame(list)?.minY ?? 0)
+        func page(_ up: Bool) -> Bool {
+            let rows = children(list)
+            guard let row = up ? rows.first : rows.last,
+                  AXUIElementPerformAction(row, (up ? "AXScrollUpByPage" : "AXScrollDownByPage") as CFString) == .success else { return false }
+            pagedConversations += up ? -1 : 1
+            Thread.sleep(forTimeInterval: 0.2)
+            return true
+        }
+        // The stand-in's place is only a guess at the way: a short look that way, then a long one
+        // the other.
+        for (up, limit) in [(above, 5), (!above, 15)] {
+            var moved = 0
+            while moved < limit {
+                if let row = inView() { return row }
+                guard page(up) else { break }
+                moved += 1
+            }
+            if let row = inView() { return row }
+            for _ in 0..<moved { _ = page(!up) }
+        }
+        throw BanterError("internal", "Messages UI: the selected conversation isn't in the list")
     }
 
     public func selectedConversationActions() throws -> [String] { actionNames(try selectedConversation()) }
@@ -389,8 +436,25 @@ public final class AXMessagesUI: MessagesUI {
         try perform(try selectedConversation(), action: action)
     }
 
+    public func restoreConversationList() {
+        defer { pagedConversations = 0 }
+        guard pagedConversations != 0, let w = try? mainWindow(), let list = find(w, { identifier($0) == "ConversationList" }) else { return }
+        let back = pagedConversations > 0 ? "AXScrollUpByPage" : "AXScrollDownByPage"
+        for _ in 0..<abs(pagedConversations) {
+            let rows = children(list)
+            guard let row = pagedConversations > 0 ? rows.first : rows.last else { return }
+            _ = AXUIElementPerformAction(row, back as CFString)
+            Thread.sleep(forTimeInterval: 0.2)
+        }
+    }
+
     public func cancelOverlays() {
         for m in openMenus() { _ = AXUIElementPerformAction(m, kAXCancelAction as CFString) }
+        // The tapback picker closes itself once a tapback is pressed; one left open (the tapback
+        // was already as asked, or a press failed) covers the whole window until cancelled.
+        if let a = try? app(), let picker = find(a, limit: 400, { identifier($0) == "TapbackPickerCollectionView" }) {
+            _ = AXUIElementPerformAction(picker, kAXCancelAction as CFString)
+        }
         if let t = replyView() { _ = AXUIElementPerformAction(t, kAXCancelAction as CFString) }
     }
 
@@ -433,9 +497,10 @@ public final class AXMessagesUI: MessagesUI {
     /// isn't a chat yet.
     func newMessageRow() -> AXUIElement? {
         guard let w = try? mainWindow(), let list = find(w, { identifier($0) == "ConversationList" }) else { return nil }
+        // "New Message", or "New Message, <recipients>" once the To field has someone.
         return find(list, limit: 60) { el in
             for label in [desc(el), title(el), attr(el, kAXValueAttribute) as String?] {
-                if let l = label, Self.bidiStripped(l) == newMessageTitle { return true }
+                if let l = label.map(Self.bidiStripped), l == newMessageTitle || l.hasPrefix(newMessageTitle + ",") { return true }
             }
             return false
         }
@@ -460,6 +525,16 @@ public final class AXMessagesUI: MessagesUI {
         return children(t).compactMap { cell in
             guard let bubble = children(cell).first, label(bubble).contains(name) else { return nil }
             return bubble
+        }
+    }
+
+    public func bubblesInView() -> [BubbleInView<AXUIElement>] {
+        guard let t = transcript(reply: false), let tf = frame(t) else { return [] }
+        return children(t).compactMap { cell in
+            // A bubble offers actions of its own (tapbacks, Reply…); dates and receipts don't.
+            guard let bubble = children(cell).first(where: { actionNames($0).contains { !$0.hasPrefix("AX") } }),
+                  let f = frame(bubble), f.maxY > tf.minY, f.minY < tf.maxY else { return nil }
+            return BubbleInView(element: bubble, label: label(bubble), offset: Double(f.midY - tf.midY), trailing: f.midX > tf.midX)
         }
     }
 
@@ -521,6 +596,11 @@ public enum MacStrings {
         let failed = ["TAP_TO_DOWNLOAD_ITEM_FAILED_ALERT_TITLE", "TAP_TO_DOWNLOAD_IMAGE_FAILED_ALERT_TITLE", "TAP_TO_DOWNLOAD_VIDEO_FAILED_ALERT_TITLE"]
             .compactMap { chat($0) }
         if !failed.isEmpty { s.downloadFailed = failed }
+        let marks = ["includes.picture", "includes.video", "image.attachment", "video.attachment", "photo.attachment",
+                     "live.photo", "audio.message.label", "sticker.unknown"].compactMap { ax($0) }
+        if !marks.isEmpty { s.attachmentLabels = Array(Set(marks + s.attachmentLabels)) }
+        if let v = ax("attachment.with.type"), let r = v.range(of: "%@") { s.attachedSuffix = String(v[r.upperBound...]) }
+        if let v = ax("balloon.message.reply.preview") { s.replyPreview = v }
         for (key, service) in [("MADRID", "iMessage"), ("MESSAGE_SERVICE_TYPE_IMESSAGE", "iMessage"), ("TEXT_MESSAGE_SMS", "SMS"),
                                ("TEXT_MESSAGE", "SMS"), ("TEXT_MESSAGE_RCS", "RCS"), ("5G_MESSAGING", "RCS")] {
             if let v = chat(key) { s.servicePlaceholders[v] = service }

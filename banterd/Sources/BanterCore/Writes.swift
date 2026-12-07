@@ -325,18 +325,55 @@ public final class Writes {
         return r
     }
 
+    /// What the agent needs to find a part's bubble when Messages' link doesn't select it (photos
+    /// and other attachments): when it was sent, which side, its kind and file name, and which of
+    /// the parts of its kind on that side in that minute it is, as the transcript shows only the
+    /// minute.
+    func hint(_ s: MessageStore, chatRowID: Int64, guid: String, part: Int) -> MessageHint? {
+        guard let r = try? targetMessage(s, guid: guid), let date = AppleTime.date(fromChatDB: r.int("date")),
+              let message = try? s.message(guid: guid) else { return nil }
+        let fromMe = r.bool("is_from_me")
+        guard let mine = message["parts"]?.array?.first(where: { $0["index"]?.int == Int64(part) }) else {
+            return MessageHint(date: date, fromMe: fromMe)
+        }
+        let kind = mine["kind"]?.string ?? "text"
+        var h = MessageHint(date: date, fromMe: fromMe, attachment: kind == "attachment", name: mine["attachment"]?["name"]?.string)
+        guard let minute = Calendar.current.dateInterval(of: .minute, for: date),
+              let rowids = try? s.db.query("""
+                SELECT m.ROWID AS r FROM chat_message_join j JOIN message m ON m.ROWID = j.message_id
+                WHERE j.chat_id = ? AND m.date >= ? AND m.date < ? AND m.is_from_me = ?
+                AND IFNULL(\(s.mcol("associated_message_type")), 0) = 0 AND IFNULL(\(s.mcol("item_type")), 0) = 0
+                ORDER BY m.date, m.ROWID
+                """, [.int(chatRowID), .int(AppleTime.chatDBValue(from: minute.start)), .int(AppleTime.chatDBValue(from: minute.end)),
+                      .int(fromMe ? 1 : 0)]).compactMap({ $0.int("r") }),
+              let messages = try? s.messages(rowids: rowids) else { return h }
+        var count = 0
+        for m in messages {
+            for p in m["parts"]?.array ?? [] where p["kind"]?.string == kind {
+                if m["guid"]?.string == guid, p["index"]?.int == Int64(part) { h.ordinal = count }
+                count += 1
+            }
+        }
+        if h.ordinal != nil { h.count = count }
+        return h
+    }
+
+    func withHint(_ params: [(String, JSON)], _ h: MessageHint?) -> JSON {
+        .object(params + (h.map { [("hint", $0.json)] } ?? []))
+    }
+
     public func react(chat: String, guid: String, part: Int, kind: String, emoji: String?, remove: Bool, clientID: String) throws -> JSON {
         guard let k = Reactions.kinds.firstIndex(of: kind), kind != "sticker" else { throw BanterError.bad("kind must be one of love, like, dislike, laugh, emphasize, question, emoji") }
         if kind == "emoji", emoji?.isEmpty != false { throw BanterError.bad("emoji reactions need emoji") }
         return try once(clientID, method: "react") {
             try requireCapability("react")
             let store = try openStore()
-            let (t, _) = try target(store, chat: chat)
+            let (t, chatRowID) = try target(store, chat: chat)
             _ = try targetMessage(store, guid: guid)
             let since = try store.maxRowID()
             var params: [(String, JSON)] = [("chat", t.json), ("guid", .string(guid)), ("part", .int(Int64(part))), ("kind", .string(kind)), ("remove", .bool(remove))]
             if let emoji { params.append(("emoji", .string(emoji))) }
-            _ = try agent.call("react", .object(params), timeout: 30)
+            _ = try agent.call("react", withHint(params, hint(store, chatRowID: chatRowID, guid: guid, part: part)), timeout: 30)
             let type = Int64((remove ? 3000 : 2000) + k)
             return try wait("react") { s in
                 let n = try s.db.scalarInt("""
@@ -354,10 +391,11 @@ public final class Writes {
         return try once(clientID, method: "reply") {
             try requireCapability("reply")
             let store = try openStore()
-            let (t, _) = try target(store, chat: chat)
+            let (t, chatRowID) = try target(store, chat: chat)
             _ = try targetMessage(store, guid: guid)
             let since = try store.maxRowID()
-            _ = try agent.call("reply", .object([("chat", t.json), ("guid", .string(guid)), ("part", .int(Int64(part))), ("text", .string(text))]), timeout: 30)
+            _ = try agent.call("reply", withHint([("chat", t.json), ("guid", .string(guid)), ("part", .int(Int64(part))), ("text", .string(text))],
+                                                 hint(store, chatRowID: chatRowID, guid: guid, part: part)), timeout: 30)
             return try wait("reply") { s in
                 guard let g = try s.db.query("SELECT guid FROM message WHERE ROWID > ? AND is_from_me = 1 AND thread_originator_guid = ? ORDER BY ROWID DESC LIMIT 1",
                                              [.int(since), .text(guid)]).first?.string("guid") else { return nil }
@@ -379,9 +417,10 @@ public final class Writes {
             let summary = SummaryInfo.decode(r.data("message_summary_info"))
             guard summary.edits.filter({ $0.part == part }).count < 5 else { throw BanterError("refused", "a message can be edited 5 times") }
             guard let chat = r.string("chat_guid") else { throw BanterError.notFound("message \(guid) has no chat") }
-            let (t, _) = try target(store, chat: chat)
+            let (t, chatRowID) = try target(store, chat: chat)
             let before = r.int("date_edited") ?? 0
-            _ = try agent.call("edit", .object([("chat", t.json), ("guid", .string(guid)), ("part", .int(Int64(part))), ("text", .string(text))]), timeout: 30)
+            _ = try agent.call("edit", withHint([("chat", t.json), ("guid", .string(guid)), ("part", .int(Int64(part))), ("text", .string(text))],
+                                                hint(store, chatRowID: chatRowID, guid: guid, part: part)), timeout: 30)
             return try wait("edit") { s in
                 let now = try s.db.scalarInt("SELECT IFNULL(date_edited, 0) FROM message WHERE guid = ?", [.text(guid)]) ?? 0
                 guard now > before else { return nil }
@@ -400,8 +439,9 @@ public final class Writes {
             let sent = AppleTime.date(fromChatDB: r.int("date")) ?? .distantPast
             guard now().timeIntervalSince(sent) <= 2 * 60 else { throw BanterError("refused", "messages can only be unsent for 2 minutes") }
             guard let chat = r.string("chat_guid") else { throw BanterError.notFound("message \(guid) has no chat") }
-            let (t, _) = try target(store, chat: chat)
-            _ = try agent.call("unsend", .object([("chat", t.json), ("guid", .string(guid)), ("part", .int(Int64(part)))]), timeout: 30)
+            let (t, chatRowID) = try target(store, chat: chat)
+            _ = try agent.call("unsend", withHint([("chat", t.json), ("guid", .string(guid)), ("part", .int(Int64(part)))],
+                                                  hint(store, chatRowID: chatRowID, guid: guid, part: part)), timeout: 30)
             return try wait("unsend") { s in
                 guard let row = try s.db.query("SELECT \(s.mcol("message_summary_info")) AS msi, \(s.mcol("date_retracted")) AS dr FROM message m WHERE m.guid = ?", [.text(guid)]).first else { return nil }
                 let info = SummaryInfo.decode(row.data("msi"))
@@ -416,7 +456,12 @@ public final class Writes {
             try requireCapability("chat.markRead")
             let store = try openStore()
             let (t, chatRowID) = try target(store, chat: chat)
-            _ = try agent.call("chat.markRead", .object([("chat", t.json)]), timeout: 30)
+            // Its newest message: the agent opens that link if the chat's own opens a New Message.
+            let latest = try store.db.query("""
+                SELECT m.guid AS g FROM chat_message_join j JOIN message m ON m.ROWID = j.message_id
+                WHERE j.chat_id = ? AND IFNULL(\(store.mcol("associated_message_type")), 0) = 0 ORDER BY m.date DESC LIMIT 1
+                """, [.int(chatRowID)]).first?.string("g")
+            _ = try agent.call("chat.markRead", .object([("chat", t.json), ("latest", .str(latest))]), timeout: 30)
             return try wait("chat.markRead") { s in
                 let unread = try s.db.scalarInt("""
                     SELECT count(*) FROM chat_message_join j JOIN message m ON m.ROWID = j.message_id
@@ -442,9 +487,10 @@ public final class Writes {
             if place.available { return try done(store, place) }
             guard let chat = place.chat else { throw BanterError.notFound("attachment \(guid) isn't in a chat") }
             try requireCapability("attachment.download")
-            let (t, _) = try target(store, chat: chat)
-            _ = try agent.call("attachment.download", .object([("chat", t.json), ("guid", .string(place.message)), ("part", .int(Int64(place.part))),
-                                                               ("name", .str(place.name))]), timeout: 45)
+            let (t, chatRowID) = try target(store, chat: chat)
+            _ = try agent.call("attachment.download", withHint([("chat", t.json), ("guid", .string(place.message)), ("part", .int(Int64(place.part))),
+                                                                ("name", .str(place.name))], hint(store, chatRowID: chatRowID, guid: place.message, part: place.part)),
+                               timeout: 45)
             return try wait("attachment.download") { s in
                 guard let p = try s.attachmentPlace(guid: guid) else { return nil }
                 if p.transferState == 6 {

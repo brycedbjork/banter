@@ -290,6 +290,13 @@ class Fake:
         if method == "send.file":
             up = self.uploads.setdefault(cid, {"params": params, "data": b""})
             return {"state": "receiving", "offset": len(up["data"])}
+        if self.args.fail_writes:
+            budget = json.loads(self.args.fail_writes)
+            failed = self.s.setdefault("failed_writes", {})
+            if failed.get(method, 0) < budget.get(method, 0):
+                failed[method] = failed.get(method, 0) + 1
+                self.save()
+                raise Err("internal", "find the selected bubble: Messages UI: the selected message not found", -32603)
         result = self.perform(method, params)
         self.s["client_ids"][cid] = result
         self.save()
@@ -702,6 +709,7 @@ def main():
     ap.add_argument("--corrupt-attachments", action="store_true")
     ap.add_argument("--typing")
     ap.add_argument("--download-fails", action="store_true")
+    ap.add_argument("--fail-writes")  # JSON {method: n}: its first n writes fail as banterd's internal errors do
     ap.add_argument("rest", nargs="*")
     args = ap.parse_args()
     fake = Fake(args)

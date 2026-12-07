@@ -40,8 +40,13 @@ final class FakeUI: MessagesUI {
     func open(_ link: MessagesLink) throws {
         log.append("open \(link.url)")
         switch link {
-        case .message(let guid, let part): current = cells["p:\(part)/\(guid)"]
-        case .chat(let t): openChat = t.guid; if drafts[t.guid] == nil { drafts[t.guid] = El("composer") }
+        case .message(let guid, let part):
+            current = cells["p:\(part)/\(guid)"]
+            if let c = linkedChats[guid] { openChat = c }
+        case .chat(let t):
+            // Messages matching no conversation to the address starts a New Message instead.
+            if chatOpensNewMessage { composeOpen = true; composeField.value = ""; return }
+            openChat = t.guid; if drafts[t.guid] == nil { drafts[t.guid] = El("composer") }
         case .compose(let handles):
             composeOpen = true
             composeTo = composeTakesRecipients ? handles.map { unreachable.contains($0) ? "\($0), Not registered" : "Someone, \($0)" } : []
@@ -113,7 +118,14 @@ final class FakeUI: MessagesUI {
     func placeholder(_ el: El) -> String { el === composeField ? composePlaceholder : "" }
     func setValue(_ el: El, _ s: String) throws { log.append("set \(el.name)=\(s)"); el.value = s }
     func pressReturn(in el: El) throws { log.append("return \(el.name)"); if el === replyField || el === composeField { el.value = "" } }
-    func selectedConversationActions() throws -> [String] { convActions }
+    func selectedConversationActions() throws -> [String] { convSequence.isEmpty ? convActions : convSequence.removeFirst() }
+    /// Answers before `convActions`, one per look: the row Messages is still updating.
+    var convSequence: [[String]] = []
+    func restoreConversationList() { log.append("restore list") }
+    var chatOpensNewMessage = false
+    var linkedChats: [String: String] = [:]   // message guid → chat its link shows
+    var inView: [BubbleInView<El>] = []
+    func bubblesInView() -> [BubbleInView<El>] { inView }
     func performOnSelectedConversation(action: String) throws { log.append("conv \(action.split(separator: "\n").first ?? "")") }
     func cancelOverlays() { if replyOpen { log.append("cancel reply view") }; replyOpen = false }
     func transcriptShowsTyping() -> Bool? { typing }
@@ -153,11 +165,139 @@ final class ActionTests: XCTestCase {
         XCTAssertEqual(Capability.compute(s, richBuilt: true)["unsend"], "messages_down")
     }
 
+    // A fixed clock face for bubble labels, as Messages would show these times.
+    static func at(_ hhmm: String) -> Date {
+        let f = DateFormatter(); f.locale = Locale(identifier: "en_US_POSIX"); f.timeZone = TimeZone(identifier: "UTC")
+        f.dateFormat = "yyyy-MM-dd HH:mm"
+        return f.date(from: "2026-12-01 " + hhmm)!
+    }
+    func actions(_ ui: FakeUI) -> UIRichActions<FakeUI> {
+        UIRichActions(ui: ui, timeLabel: { d in
+            let f = DateFormatter(); f.locale = Locale(identifier: "en_US_POSIX"); f.timeZone = TimeZone(identifier: "UTC")
+            f.dateFormat = "h:mm\u{202F}a"
+            return f.string(from: d)
+        })
+    }
+    func inView(_ ui: FakeUI, _ items: [(String, String, Double, Bool)]) -> [FakeUI.El] {
+        let els = items.map { item -> FakeUI.El in
+            let e = FakeUI.El(item.0); e.label = item.1; e.actions = ["AXShowMenu", "Name:Heart\nTarget:0x0", "Name:Reply…\nTarget:0x0"]; return e
+        }
+        ui.inView = zip(els, items).map { BubbleInView(element: $0, label: $1.1, offset: $1.2, trailing: $1.3) }
+        return els
+    }
+
+    func testOneToOneLinksEncodeThePlus() {
+        // A literal + reaches Messages as a space, and it starts a New Message instead.
+        XCTAssertEqual(MessagesLink.chat(chat).url, "imessage:open?address=%2B14155550101")
+        let mail = ChatTarget(guid: "any;-;ada@example.com", identifier: "ada@example.com", isGroup: false, service: "iMessage", handles: [])
+        XCTAssertEqual(MessagesLink.chat(mail).url, "imessage:open?address=ada@example.com")
+    }
+
+    func testReplyToAPhotoMessagesScrolledToButDidNotSelect() throws {
+        // macOS 26.7: a message link selects text bubbles only; a photo is scrolled to the middle.
+        let ui = FakeUI()
+        let els = inView(ui, [("text before", "Someone, see you at six, 4:50 PM", -300, false),
+                              ("photo", "Someone, Includes picture, 4:51 PM", 12, false),
+                              ("caption", "Someone, look at this, 4:51 PM", 110, false),
+                              ("mine", "Bryce, Includes picture, 4:51 PM", 220, true),
+                              // The copy of the photo Messages shows above a reply to it.
+                              ("preview", "Someone, Reply Preview, Includes picture, 4:51 PM", 330, false)])
+        _ = els
+        let a = actions(ui)
+        let hint = MessageHint(date: Self.at("16:51"), fromMe: false, attachment: true, name: "IMG_0001.PNG", ordinal: 0, count: 1)
+        try a.reply(chat, guid: "P1", part: 0, text: "nice", hint: hint)
+        XCTAssertTrue(ui.log.contains("perform Name:Reply…"))
+        XCTAssertTrue(ui.log.contains("set reply=nice"))
+        // React and edit find it the same way.
+        ui.log = []
+        try a.react(chat, guid: "P1", part: 0, kind: "love", emoji: nil, remove: false, hint: hint)
+        XCTAssertEqual(ui.log.filter { $0.hasPrefix("perform") }, ["perform Name:Heart"])
+        // No hint (an older serve): as before, the selected bubble or nothing.
+        XCTAssertThrowsError(try a.reply(chat, guid: "P1", part: 0, text: "x")) { e in
+            XCTAssertEqual((e as? BanterError)?.message, "find the selected bubble: no bubble")
+        }
+    }
+
+    func testAPhotoAmongSeveralAtTheSameMinute() throws {
+        let ui = FakeUI()
+        let els = inView(ui, [("first", "Someone, Includes picture, 4:51 PM", -200, false),
+                              ("second", "Someone, Includes picture, 4:51 PM", -5, false),
+                              ("third", "Someone, Includes picture, 4:51 PM", 190, false)])
+        let a = actions(ui)
+        // All three of the minute's in view: the ordinal says which.
+        var hint = MessageHint(date: Self.at("16:51"), fromMe: false, attachment: true, ordinal: 2, count: 3)
+        try a.react(chat, guid: "P2", part: 0, kind: "love", emoji: nil, remove: false, hint: hint)
+        XCTAssertEqual(a.pickInViewName(hint, ui), "third")
+        // Some scrolled away: the one in the middle, where Messages put the linked message.
+        hint.count = 5; hint.ordinal = 3
+        XCTAssertEqual(a.pickInViewName(hint, ui), "second")
+        // Nothing clearly in the middle: refused rather than guessed.
+        ui.inView[1].offset = 150
+        XCTAssertThrowsError(try a.reply(chat, guid: "P2", part: 0, text: "x", hint: hint)) { e in
+            XCTAssertEqual((e as? BanterError)?.message,
+                           "find the selected bubble: find the linked bubble: Messages UI: Messages selected no bubble, and 3 in view look like the message")
+        }
+        XCTAssertFalse(ui.log.contains { $0.hasPrefix("set reply") })
+        _ = els
+    }
+
+    func testAStaleTextSelectionIsNotTakenForAPhoto() throws {
+        let ui = FakeUI()
+        let text = ui.bubble("P3", actions: ["Name:Heart\nTarget:0x0"])
+        text.label = "Someone, an earlier text, 4:51 PM"
+        let els = inView(ui, [("photo", "Someone, Includes picture, 4:51 PM", 0, false)])
+        let a = actions(ui)
+        try a.react(chat, guid: "P3", part: 0, kind: "love", emoji: nil, remove: false,
+                    hint: MessageHint(date: Self.at("16:51"), fromMe: false, attachment: true))
+        XCTAssertEqual(ui.log.filter { $0.hasPrefix("perform") }, ["perform Name:Heart"])
+        XCTAssertEqual(a.pickInViewName(MessageHint(date: Self.at("16:51"), fromMe: false, attachment: true), ui), "photo")
+        // A text part's own selection is taken as before.
+        XCTAssertEqual(try a.linkedBubble(MessageHint(date: Self.at("16:51"), fromMe: false)).name, "bubble P3")
+        _ = els
+    }
+
+    func testMarkReadWaitsOutARowWithNoActions() throws {
+        // The stand-in Accessibility gives for a row out of view, or one mid-update, offers nothing.
+        let ui = FakeUI()
+        ui.convSequence = [[], ["AXPress"]]
+        let a = UIRichActions(ui: ui)
+        try a.markRead(chat)
+        XCTAssertTrue(ui.log.contains("conv Name:Mark as Read"))
+        XCTAssertTrue(ui.log.contains("restore list"))
+        ui.convActions = ["AXPress"]
+        XCTAssertThrowsError(try a.markRead(chat)) { e in
+            XCTAssertEqual((e as? BanterError)?.message,
+                           "find Mark as Read: Messages UI: the conversation offers no Mark as Read action (it offers: none)")
+        }
+    }
+
+    func testMarkReadNeverActsOnANewMessage() throws {
+        let ui = FakeUI()
+        ui.chatOpensNewMessage = true
+        let a = UIRichActions(ui: ui)
+        XCTAssertThrowsError(try a.markRead(chat)) { e in
+            XCTAssertEqual((e as? BanterError)?.message, "open the chat: Messages UI: Messages opened a New Message instead of the conversation")
+        }
+        XCTAssertTrue(ui.log.contains("discard"))
+        XCTAssertFalse(ui.composeOpen)
+        XCTAssertFalse(ui.log.contains { $0.hasPrefix("conv") })
+        // Its newest message's link shows the conversation.
+        ui.linkedChats["L1"] = chat.guid
+        try a.markRead(chat, latest: "L1")
+        XCTAssertTrue(ui.log.contains("open imessage:open?message-guid=p:0/L1"))
+        XCTAssertTrue(ui.log.contains("conv Name:Mark as Read"))
+        // Typing never types into it either.
+        ui.log = []
+        ui.openChat = nil
+        XCTAssertThrowsError(try a.setTyping(chat, on: true))
+        XCTAssertFalse(ui.log.contains("set compose= "))
+    }
+
     func testLinksAndScriptIDs() {
         // Same shape as Beeper's deep links (scheme and path, no host).
         XCTAssertEqual(MessagesLink.message(guid: "ABC-1", part: 2).url, "imessage:open?message-guid=p:2/ABC-1")
         XCTAssertEqual(MessagesLink.chat(group).url, "imessage:open?groupid=chat9")
-        XCTAssertEqual(MessagesLink.chat(chat).url, "imessage:open?address=+14155550101")
+        XCTAssertEqual(MessagesLink.chat(chat).url, "imessage:open?address=%2B14155550101")
         XCTAssertEqual(chat.appleScriptIDs.prefix(2), ["any;-;+14155550101", "iMessage;-;+14155550101"])
         XCTAssertTrue(group.appleScriptIDs.contains("iMessage;+;chat9"))
         XCTAssertEqual(ChatTarget(json: chat.json), chat)
@@ -355,5 +495,12 @@ final class ActionTests: XCTestCase {
         XCTAssertEqual(AgentService.logLine(op: "reply", reply: ok), "reply: performed")
         let err = JSON.object([("error", .object([("kind", .string("internal")), ("message", .string("find the reply field: Messages UI: the focused text field not found"))]))])
         XCTAssertEqual(AgentService.logLine(op: "reply", reply: err), "reply: internal: find the reply field: Messages UI: the focused text field not found")
+    }
+}
+
+extension UIRichActions where UI == FakeUI {
+    func pickInViewName(_ hint: MessageHint, _ ui: FakeUI) -> String? {
+        if case .one(let el) = pickInView(hint) { return el.name }
+        return nil
     }
 }

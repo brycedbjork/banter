@@ -6,7 +6,7 @@ set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 "$root/bin/build" >/dev/null
 out="${OUT:-$root/screenshots}"
-scenarios="${SCENARIOS:-main narrow actions links download locked grant offline firstrun search compose keys quickreply}"
+scenarios="${SCENARIOS:-main whatsapp narrow actions links download locked grant offline firstrun search compose keys quickreply}"
 themes="${THEMES:-ponzu-light ponzu-dark}"
 for theme in $themes; do
   for scenario in $scenarios; do

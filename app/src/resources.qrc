@@ -12,6 +12,7 @@
         <file alias="MessageRow.qml">MessageRow.qml</file>
         <file alias="QuickReplyWindow.qml">QuickReplyWindow.qml</file>
         <file alias="SearchPalette.qml">SearchPalette.qml</file>
+        <file alias="ServiceIcon.qml">ServiceIcon.qml</file>
         <file alias="StatusBanner.qml">StatusBanner.qml</file>
         <file alias="ThreadPane.qml">ThreadPane.qml</file>
         <file alias="banter.svg">../share/banter.svg</file>

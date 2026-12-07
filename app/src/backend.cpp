@@ -381,7 +381,7 @@ void Backend::onNotification(const QString &method, const QJsonObject &params) {
                 if (!m_subscribing)
                     notifyIncoming(message);
                 emit messageArrived(chatGuid, message.value("guid").toString());
-                if (chatGuid == m_currentChat && m_windowActive && capability("chat.markRead") == "ok")
+                if (chatGuid == m_currentChat && m_windowActive && capability(capabilityKey("chat.markRead", chatGuid)) == "ok")
                     markRead(chatGuid);
             }
         }
@@ -412,6 +412,12 @@ void Backend::setCapabilities(const QJsonObject &capabilities) {
     pump();
 }
 
+// Writes to a WhatsApp chat, message or attachment have capabilities of their
+// own: whatsapp.<method>. Everything else is Messages'.
+QString Backend::capabilityKey(const QString &method, const QString &target) {
+    return target.startsWith(QLatin1String("whatsapp:")) ? QStringLiteral("whatsapp.") + method : method;
+}
+
 QString Backend::capability(const QString &method) const {
     if (!m_live)
         return "offline";
@@ -430,10 +436,18 @@ bool Backend::needsAccessibility() const {
     return capability("react") == "no_grant";
 }
 
-QString Backend::explainCapability(const QString &method) const {
-    const QString state = capability(method);
+QString Backend::explainCapability(const QString &key) const {
+    const QString state = capability(key);
     if (state == "ok")
         return {};
+    const bool whatsApp = key.startsWith(QLatin1String("whatsapp."));
+    const QString method = whatsApp ? key.mid(9) : key;
+    if (whatsApp && state == "whatsapp_down")
+        return tr("WhatsApp isn't open on %1. It goes out once it is.").arg(m_config.host);
+    if (whatsApp && state == "no_grant")
+        return tr("Needs Accessibility for banterd on %1: System Settings › Privacy & Security › Accessibility.").arg(m_config.host);
+    if (whatsApp && state == "not_built")
+        return tr("banter can't do this on WhatsApp yet.");
     if (state == "offline")
         return tr("Not connected to %1. It goes out when banter reconnects.").arg(m_config.host);
     if (state == "locked")
@@ -843,7 +857,10 @@ QList<QVariantMap> Backend::threadRows() const {
         QString receipt;
         if (i == lastFromMe) {
             const QDateTime read = parseTime(m.value("read").toString());
-            if (read.isValid())
+            // WhatsApp keeps whether a message was read, not when.
+            if (read.isValid() && m.value("service").toString() == "WhatsApp")
+                receipt = tr("Read");
+            else if (read.isValid())
                 receipt = tr("Read %1").arg(shortTime(read));
             else if (!m.value("delivered").toString().isEmpty())
                 receipt = tr("Delivered");
@@ -899,7 +916,7 @@ QList<QVariantMap> Backend::threadRows() const {
                             {"sms", chat.value("service").toString() == "SMS"},
                             {"sendState", item.state},
                             {"error", item.state == "failed" ? item.error
-                                      : item.state == "held" ? explainCapability(item.method) : QString()}};
+                                      : item.state == "held" ? explainCapability(capabilityKey(item.method, item.chat)) : QString()}};
     }
     return rows;
 }
@@ -931,7 +948,7 @@ void Backend::rebuildThread() {
 // automatically; its "Download on the Mac" stays for a manual try.
 void Backend::autoDownload() {
     if (!m_live || !m_windowActive || m_currentChat.isEmpty() || m_currentChat.startsWith("new:")
-        || capability("attachment.download") != "ok")
+        || capability(capabilityKey("attachment.download", m_currentChat)) != "ok")
         return;
     for (auto it = m_macDownloads.cbegin(); it != m_macDownloads.cend(); ++it)
         if (it.value() == "downloading")
@@ -1090,9 +1107,10 @@ void Backend::setWindowActive(bool active) {
 // Writes -------------------------------------------------------------------
 
 QString Backend::enqueue(const QString &method, const QString &chat, const QJsonObject &params, const QString &) {
-    const QString state = capability(method);
-    if (refuses(method))
-        return explainCapability(method);
+    const QString key = capabilityKey(method, chat);
+    const QString state = capability(key);
+    if (refuses(key))
+        return explainCapability(key);
     OutboxItem item;
     item.clientId = QUuid::createUuid().toString(QUuid::WithoutBraces);
     item.chat = chat;
@@ -1113,9 +1131,10 @@ void Backend::pump() {
     for (const OutboxItem &item : m_store->outbox()) {
         if (item.state == "failed")
             continue;
-        const QString state = capability(item.method);
-        if (refuses(item.method)) {
-            m_store->updateOutbox(item.clientId, "failed", explainCapability(item.method));
+        const QString key = capabilityKey(item.method, item.chat);
+        const QString state = capability(key);
+        if (refuses(key)) {
+            m_store->updateOutbox(item.clientId, "failed", explainCapability(key));
             continue;
         }
         // `unknown` means banterd will try and confirm against chat.db.
@@ -1411,13 +1430,14 @@ QString Backend::missingAttachment(const QString &messageGuid) const {
 QString Backend::downloadAttachment(const QString &guid) {
     if (guid.isEmpty() || m_macDownloads.value(guid) == "downloading")
         return {};
-    const QString state = capability("attachment.download");
+    const QString key = capabilityKey("attachment.download", guid);
+    const QString state = capability(key);
     if (state == "locked")
         return tr("%1's screen is locked. Unlock it to download this.").arg(m_config.host);
     if (state == "offline")
         return tr("Not connected to %1.").arg(m_config.host);
     if (state != "ok" && state != "unknown")
-        return explainCapability("attachment.download");
+        return explainCapability(key);
     m_macDownloads[guid] = "downloading";
     rebuildThread();
     const QJsonObject params{{"attachment", guid}, {"client_id", QUuid::createUuid().toString(QUuid::WithoutBraces)}};
@@ -1433,7 +1453,7 @@ QString Backend::downloadAttachment(const QString &guid) {
                               } else if (error.kind == "unconfirmed") {
                                   m_macDownloads[guid] = tr("Messages on %1 didn't finish downloading it").arg(m_config.host);
                               } else if (error.kind == "unavailable") {
-                                  m_macDownloads[guid] = capability("attachment.download") == "locked"
+                                  m_macDownloads[guid] = capability(capabilityKey("attachment.download", guid)) == "locked"
                                       ? tr("%1's screen is locked").arg(m_config.host)
                                       : explainCapability("attachment.download");
                               } else {
@@ -1446,7 +1466,7 @@ QString Backend::downloadAttachment(const QString &guid) {
 }
 
 void Backend::setTyping(bool on) {
-    if (on == m_typingSent || m_currentChat.isEmpty() || m_currentChat.startsWith("new:") || capability("typing.set") != "ok")
+    if (on == m_typingSent || m_currentChat.isEmpty() || m_currentChat.startsWith("new:") || capability(capabilityKey("typing.set", m_currentChat)) != "ok")
         return;
     m_typingSent = on;
     m_connection->request("typing.set", {{"chat", m_currentChat}, {"on", on}});
@@ -1492,12 +1512,15 @@ QVariantMap Backend::messageActions(const QString &guid) const {
     const qint64 editLeft = 15 * 60 - age, unsendLeft = 2 * 60 - age;
     const int editsLeft = 5 - edits;
 
+    // A WhatsApp message's writes have capabilities of their own.
+    const auto key = [&guid](const QString &method) { return capabilityKey(method, guid); };
+    const bool whatsApp = guid.startsWith(QLatin1String("whatsapp:"));
     QString myReaction;
     for (const auto &value : m.value("reactions").toArray())
         if (value.toObject().value("from_me").toBool())
             myReaction = value.toObject().value("kind").toString();
 
-    auto note = [this](const QString &method) {
+    auto note = [this](const QString &method) {  // method: a capability key
         const QString state = capability(method);
         return state == "ok" ? QString()
             : state == "locked" || state == "offline" ? tr("held")
@@ -1509,33 +1532,41 @@ QVariantMap Backend::messageActions(const QString &guid) const {
     result["text"] = text;
     result["fromMe"] = fromMe;
     result["myReaction"] = myReaction;
-    result["react"] = capability("react");
-    result["reactAvailable"] = !refuses("react");
-    result["reactNote"] = note("react");
-    result["reply"] = capability("reply");
-    result["replyAvailable"] = !refuses("reply");
-    result["replyNote"] = note("reply");
+    result["react"] = capability(key("react"));
+    result["reactAvailable"] = !refuses(key("react"));
+    result["reactNote"] = note(key("react"));
+    result["reply"] = capability(key("reply"));
+    result["replyAvailable"] = !refuses(key("reply"));
+    result["replyNote"] = note(key("reply"));
+    result["replyWhyNot"] = explainCapability(key("reply"));
     const bool canEdit = fromMe && !text.isEmpty() && editLeft > 0 && editsLeft > 0;
-    result["canEdit"] = canEdit && !refuses("edit");
-    result["showEdit"] = fromMe && !text.isEmpty();
+    result["canEdit"] = canEdit && !refuses(key("edit"));
+    result["showEdit"] = fromMe && !text.isEmpty() && !whatsApp; // Messages' rules; not built for WhatsApp
     result["editNote"] = !canEdit ? (editsLeft <= 0 ? tr("no edits left") : tr("15 minutes have passed"))
-        : refuses("edit") ? note("edit")
+        : refuses(key("edit")) ? note(key("edit"))
         : tr("%1 min left · %n edits left", "", editsLeft).arg((editLeft + 59) / 60);
-    result["editWhyNot"] = !canEdit ? tr("Messages allows edits for 15 minutes, 5 times.") : explainCapability("edit");
+    result["editWhyNot"] = !canEdit ? tr("Messages allows edits for 15 minutes, 5 times.") : explainCapability(key("edit"));
     const bool canUnsend = fromMe && unsendLeft > 0;
-    result["canUnsend"] = canUnsend && !refuses("unsend");
-    result["showUnsend"] = fromMe;
+    result["canUnsend"] = canUnsend && !refuses(key("unsend"));
+    result["showUnsend"] = fromMe && !whatsApp;
     result["unsendNote"] = !canUnsend ? tr("2 minutes have passed")
-        : refuses("unsend") ? note("unsend")
+        : refuses(key("unsend")) ? note(key("unsend"))
         : tr("%1 left").arg(durationText(double(unsendLeft)));
-    result["unsendWhyNot"] = !canUnsend ? tr("Messages allows unsending for 2 minutes.") : explainCapability("unsend");
+    result["unsendWhyNot"] = !canUnsend ? tr("Messages allows unsending for 2 minutes.") : explainCapability(key("unsend"));
     QStringList receipt;
     if (fromMe) {
         const QDateTime delivered = parseTime(m.value("delivered").toString()), read = parseTime(m.value("read").toString());
-        if (delivered.isValid())
-            receipt << tr("Delivered %1").arg(shortTime(delivered));
-        if (read.isValid())
-            receipt << tr("Read %1").arg(shortTime(read));
+        // WhatsApp keeps whether, not when: its receipts carry the sent time.
+        if (whatsApp && read.isValid())
+            receipt << tr("Sent %1").arg(shortTime(parseTime(m.value("sent").toString()))) << tr("Read");
+        else if (whatsApp && delivered.isValid())
+            receipt << tr("Sent %1").arg(shortTime(parseTime(m.value("sent").toString()))) << tr("Delivered");
+        else {
+            if (delivered.isValid())
+                receipt << tr("Delivered %1").arg(shortTime(delivered));
+            if (read.isValid())
+                receipt << tr("Read %1").arg(shortTime(read));
+        }
         if (receipt.isEmpty())
             receipt << tr("Sent %1").arg(shortTime(parseTime(m.value("sent").toString())));
     } else {

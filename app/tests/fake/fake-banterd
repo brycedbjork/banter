@@ -33,6 +33,10 @@ import time
 CHUNK = 192 * 1024
 ALL_OK = {m: "ok" for m in ["send.text", "send.file", "chat.create", "react", "reply", "edit", "unsend",
                             "chat.markRead", "typing.set", "attachment.download"]}
+# WhatsApp chats have capabilities of their own; banterd builds only sending text there.
+ALL_OK.update({"whatsapp." + m: "not_built" for m in ["send.file", "react", "reply", "edit", "unsend", "chat.markRead",
+                                                      "typing.set", "attachment.download"]})
+ALL_OK["whatsapp.send.text"] = "ok"
 
 
 # Made-up people. Photos are drawn here as SVG so nothing real is involved.
@@ -45,6 +49,9 @@ PEOPLE = {
     "sam": ("Sam Ortiz", "+14155550144", ("#9a6b4f", "#d49c78", "#3b2a20", "#8aa59b")),
     "saul": ("Saul Navarro", "+14155550155", None),
     "noor": ("Noor Haddad", "noor.haddad@example.com", ("#b98563", "#ecc2a0", "#24160f", "#a58bb5")),
+    "ines": ("Inês Duarte", "+14155550161", ("#c08a66", "#efc3a2", "#3a2418", "#9bb7a0")),
+    "tomas": ("Tomás Reis", "+14155550166", ("#93684c", "#d8a17c", "#1f1611", "#c9a96b")),
+    "rui": ("Rui Costa", "+14155550171", None),
 }
 
 
@@ -165,7 +172,7 @@ class Fake:
         self.s["rowid"] += 1
         chat_obj = self.s["chats"][chat]
         m = {
-            "guid": "fake-%d" % self.s["rowid"], "chat": chat, "rowid": self.s["rowid"], "from_me": from_me,
+            "guid": ("whatsapp:fake-%d" if chat.startswith("whatsapp:") else "fake-%d") % self.s["rowid"], "chat": chat, "rowid": self.s["rowid"], "from_me": from_me,
             "sender": None if from_me else person(sender), "service": chat_obj["service"], "sent": self.now(),
             "delivered": self.now() if from_me else None, "read": None,
             "parts": parts or [{"index": 0, "kind": "text", "text": text, "mentions": [], "links": []}],
@@ -189,7 +196,8 @@ class Fake:
             if params.get("protocol") != 1:
                 raise Err("bad_request", "unsupported protocol", -32602, {"supported": [1]})
             return {"server": "banterd/0.1.0-fake", "macos": "26.7.3", "db_id": self.s["db_id"],
-                    "capabilities": self.s["caps"], "cursor": str(self.s["seq"])}
+                    "capabilities": self.s["caps"], "cursor": str(self.s["seq"]),
+                    "whatsapp": {"running": True, "synced": self.now()}}
         if method == "subscribe":
             cursor = params.get("cursor")
             if cursor is not None and self.args.cursor_expired:
@@ -577,7 +585,7 @@ def seed(now):
     def msg(chat_guid, when, from_me, text=None, sender=None, **extra):
         s["rowid"] += 1
         c = s["chats"][chat_guid]
-        m = {"guid": "seed-%d" % s["rowid"], "chat": chat_guid, "rowid": s["rowid"], "from_me": from_me,
+        m = {"guid": ("whatsapp:seed-%d" if chat_guid.startswith("whatsapp:") else "seed-%d") % s["rowid"], "chat": chat_guid, "rowid": s["rowid"], "from_me": from_me,
              "sender": None if from_me else person(sender or (c["participants"][0]["contact_id"][2:]
                                                                if c["participants"][0]["contact_id"].startswith("C-")
                                                                else c["participants"][0]["handle"])),
@@ -645,6 +653,21 @@ def seed(now):
         reply_to={"guid": leaving["guid"], "part": 0}, thread_reply_count=2)
     msg(maya, at(14, 15), True, None, kind="unsent_notice")
     msg(maya, now - dt.timedelta(seconds=50), True, "7 works. I'll grab coffee on the way", read=iso(now - dt.timedelta(seconds=30)))
+
+    # WhatsApp chats, in the same list: a group and a 1:1.
+    lisbon = "whatsapp:120363000000000001@g.us"
+    chat(lisbon, "Lisbon trip", ["ines", "tomas", "rui"], service="WhatsApp", group=True)
+    weekend = msg(lisbon, at(13, 30), False, "which weekend works for everyone?", "tomas")
+    msg(lisbon, at(13, 33), True, "the 14th, I'm free all weekend", read=iso(at(13, 33)),
+        reply_to={"guid": weekend["guid"], "part": 0})
+    booked = msg(lisbon, at(13, 40), False, "flights are booked! 🇵🇹", "ines")
+    booked["reactions"] = [{"kind": "emoji", "emoji": "🎉", "part": 0, "from_me": True, "sender": None, "at": iso(at(13, 41))},
+                           {"kind": "emoji", "emoji": "🎉", "part": 0, "from_me": False, "sender": person("rui"), "at": iso(at(13, 42))}]
+    tomas = "whatsapp:14155550166@s.whatsapp.net"
+    chat(tomas, "Tomás Reis", ["tomas"], service="WhatsApp", unread=2)
+    msg(tomas, at(12, 1), False, "did you see the ferry times?")
+    msg(tomas, at(12, 5), False, None,
+        parts=[attachment("whatsapp:att:voice-1", "WhatsApp Audio.ogg", "audio/ogg; codecs=opus", 61000, 0, 0, is_voice=True, duration=38)])
 
     # Links with Messages' previews: one with an image and icon, one Messages has no image for.
     s["blobs"]["att-trail"] = {"mime": "image/svg+xml", "data": base64.b64encode(TRAIL_SVG).decode()}

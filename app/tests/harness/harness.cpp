@@ -91,7 +91,7 @@ int main(int argc, char *argv[]) {
         fake << "--caps" << R"({"send.text":"no_grant","react":"not_built","reply":"not_built","edit":"not_built","unsend":"not_built","chat.markRead":"not_built","typing.set":"not_built"})";
     if (scenario == "narrow")
         size = QSize(620, 1000);
-    else if (scenario != "main")
+    else if (scenario != "main" && scenario != "whatsapp")
         size = QSize(900, 620);
     if (scenario == "quickreply" || scenario == "links" || scenario == "download")
         size = QSize(1270, 1000);
@@ -156,6 +156,10 @@ int main(int argc, char *argv[]) {
             QMetaObject::invokeMethod(thread, "doAction", Q_ARG(QVariant, "reply"), Q_ARG(QVariant, QVariant()));
             typeText(window, "then I'm bringing the good speaker");
         }
+    } else if (scenario == "whatsapp") {
+        // A WhatsApp group open in the one list: its network's mark on each preview, theme colours.
+        open("whatsapp:120363000000000001@g.us");
+        typeText(window, "booking the hotel tonight");
     } else if (scenario == "links") {
         open("iMessage;+;climb");
     } else if (scenario == "download") {

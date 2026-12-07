@@ -2,7 +2,7 @@
 
 ![banter in Ponzu Light, a made-up conversation](docs/screenshots/main-ponzu-light.png)
 
-`banter` reads and answers your iMessages on Omarchy through a Mac you own. It starts `ssh -T -o BatchMode=yes <host> banterd serve` and speaks [protocol v1](../docs/protocol.md) over that pipe, keeps a local copy so it opens instantly and reads offline, and follows the Omarchy theme, language and window rounding live.
+`banter` reads and answers your iMessages, and your WhatsApp chats, on Omarchy through a Mac you own. It starts `ssh -T -o BatchMode=yes <host> banterd serve` and speaks [protocol v1](../docs/protocol.md) over that pipe, keeps a local copy so it opens instantly and reads offline, and follows the Omarchy theme, language and window rounding live.
 
 C++ and Qt Quick, built with CMake into one binary, the way Omarchy's own apps are.
 
@@ -39,6 +39,7 @@ A different Mac (or a rebuilt `chat.db`) has a new `db_id`, and banter drops its
 - **Needs Accessibility**: tapbacks, replies, edits, unsends, mark-as-read and typing drive Messages' window, so `banterd` needs Accessibility on the Mac (System Settings › Privacy & Security › Accessibility › banterd). Until it has it, banterd reports them `no_grant`, banter shows a SETUP banner, and those actions say so instead of being held: unlocking alone wouldn't send them. Reading, plain messages and photos work without it.
 - **Not downloaded on the Mac**: a photo or file Messages on the Mac never fetched (Messages in iCloud synced the message but not the file, or the transfer never started) shows its name and **Download on the Mac** (`d` on the picked message). banterd clicks it in Messages' transcript, which is the only thing that makes Messages fetch it: Downloading… shows until the photo lands, or Messages' own "couldn't download it". It needs what tapbacks need (Accessibility, an unlocked screen) and switches the chat Messages shows on the Mac, so banter never does it by itself when a chat opens.
 - **Not built**: when `banterd` reports a capability as `not_built`, the action says so instead of pretending.
+- **WhatsApp**: when the Mac has WhatsApp for Mac, its chats are in the same list, newest first, with a small mark before each preview for the network (iMessage, SMS, WhatsApp); colours follow the theme whatever the network. The same person on Messages and on WhatsApp is two rows. Messages to a WhatsApp chat go through WhatsApp on the Mac (`whatsapp.send.text`), and wait, marked held, while WhatsApp isn't open there. Tapbacks, replies, edits, unsends, files and mark-as-read aren't built for WhatsApp yet, and say so.
 
 ## Notifications and quick reply
 

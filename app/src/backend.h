@@ -152,6 +152,7 @@ public:
     Q_INVOKABLE QString explainCapability(const QString &method) const;
     // not_built or no_grant: the action is explained, never queued or held.
     bool refuses(const QString &method) const;
+    static QString capabilityKey(const QString &method, const QString &target);
     // The actions open on one message: tapback, reply, edit and unsend with
     // what's left of Messages' time windows, and its receipts.
     Q_INVOKABLE QVariantMap messageActions(const QString &guid) const;

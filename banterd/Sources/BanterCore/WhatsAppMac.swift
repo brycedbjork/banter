@@ -395,10 +395,12 @@ public final class AXWhatsApp: WhatsAppDriver {
                 pb.clearContents()
                 pb.writeObjects([URL(fileURLWithPath: path) as NSURL])
                 let pressed = AXUIElementPerformAction(paste, kAXPressAction as CFString)
-                // WhatsApp reads the clipboard as the editor opens; put it back once it has.
+                // WhatsApp reads the file from the clipboard after its editor opens: put the
+                // clipboard back only once it has had time to (sooner, and Send sends nothing).
                 let editor = try? poll(5, "the send editor didn't open") {
                     findInApp(limit: 3000) { identifier($0) == "WAMultiSendBottomBarView_SendButton" }
                 }
+                if editor != nil { Thread.sleep(forTimeInterval: 1.5) }
                 restorePasteboard(pb, saved)
                 guard pressed == .success, let editor else {
                     discardEditor()
@@ -417,11 +419,13 @@ public final class AXWhatsApp: WhatsAppDriver {
                 discardEditor()
                 throw BanterError("internal", "WhatsApp UI: couldn't press Send (\(r.rawValue))", reason: "not_sent")
             }
-            // Still open: it didn't take the press. Discarding it sends nothing, and serve answers
-            // unconfirmed when no row appears.
+            // Still open: it didn't take the press. Discarding it sends nothing.
             if (try? poll(5, "the send editor didn't close") {
                 findInApp(limit: 3000) { identifier($0) == "WAMultiSendBottomBarView_SendButton" } == nil ? true : nil
-            }) == nil { discardEditor() }
+            }) == nil {
+                discardEditor()
+                throw BanterError("internal", "WhatsApp UI: the send editor didn't take Send", reason: "not_sent")
+            }
         }
     }
 

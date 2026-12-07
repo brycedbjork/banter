@@ -1647,7 +1647,9 @@ void Backend::viewAttachment(const QString &guid) {
             if (value.toMap().value("guid").toString() == guid)
                 mime = value.toMap().value("mime").toString();
     // Qt reads JPEG, PNG, GIF and WebP; banterd converts the rest (HEIC, TIFF).
-    const bool native = mime == "image/jpeg" || mime == "image/png" || mime == "image/gif" || mime == "image/webp";
+    // Videos come as they are, for the lightbox's player.
+    const bool native = mime == "image/jpeg" || mime == "image/png" || mime == "image/gif" || mime == "image/webp"
+        || mime.startsWith("video/");
     fetchAttachment(guid, native ? "original" : "jpeg", [this, guid](const QString &path) {
         if (!path.isEmpty())
             emit attachmentViewable(guid, QUrl::fromLocalFile(path).toString());

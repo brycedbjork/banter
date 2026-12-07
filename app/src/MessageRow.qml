@@ -131,8 +131,7 @@ Item {
                     }
                     HoverHandler { cursorShape: Qt.PointingHandCursor }
                     TapHandler {
-                        onTapped: attachment.modelData.video ? backend.openAttachment(attachment.modelData.guid)
-                                                             : row.viewImage(attachment.modelData.guid)
+                        onTapped: row.viewImage(attachment.modelData.guid)
                     }
                     Rectangle {
                         visible: attachment.modelData.video && !!attachment.modelData.thumb

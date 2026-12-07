@@ -35,7 +35,7 @@ jobs:
             source "$RUNNER_TEMP/PKGBUILD"
             deps=("${depends[@]}" "${makedepends[@]}" "${checkdepends[@]}")
           else
-            deps=(qt6-base qt6-declarative qt6-svg qt6-wayland openssh xdg-desktop-portal python ttf-jetbrains-mono)
+            deps=(qt6-base qt6-declarative qt6-svg qt6-wayland qt6-multimedia qt6-multimedia-ffmpeg openssh xdg-desktop-portal python ttf-jetbrains-mono)
           fi
           pacman -S --noconfirm --needed base-devel cmake dbus "${deps[@]%%[<>=]*}"
 

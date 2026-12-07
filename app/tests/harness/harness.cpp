@@ -180,6 +180,14 @@ int main(int argc, char *argv[]) {
             QTest::qWait(800);
             QMetaObject::invokeMethod(thread, "imageRequested", Q_ARG(QString, "att-cabin"));
         }
+    } else if (scenario == "lightbox-video") {
+        // A video plays in the lightbox; paused partway so the scrubber shows.
+        open("iMessage;+;climb");
+        QTest::qWait(800);
+        QMetaObject::invokeMethod(thread, "imageRequested", Q_ARG(QString, "att-ridge-clip"));
+        QTest::qWait(1500);
+        QTest::keyClick(window, Qt::Key_Space);
+        QTest::keyClick(window, Qt::Key_Comma);
     } else if (scenario == "longreply") {
         // Replying to a long, many-lined message: the bar above the composer stays one line.
         open(maya);

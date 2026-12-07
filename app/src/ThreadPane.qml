@@ -24,6 +24,7 @@ Rectangle {
     signal searchRequested(bool inChat)
     signal helpRequested()
     signal backRequested()
+    signal imageRequested(string guid) // show this photo in the lightbox
 
     // A word beside a message for a moment ("Copied"), in its empty side.
     property string flashGuid: ""
@@ -173,7 +174,11 @@ Rectangle {
             flash(row.guid, qsTr("Copied"))
             focusComposer() // done with the message
         } else if (action === "open") {
-            if (row.attachments.length) backend.openAttachment(row.attachments[0].guid)
+            if (row.attachments.length) {
+                const first = row.attachments[0]
+                if (first.image && !first.video) imageRequested(first.guid)
+                else backend.openAttachment(first.guid)
+            }
         }
         if (error) toast(error)
     }
@@ -573,6 +578,7 @@ Rectangle {
                     return bottom + 260 > messages.height && y - messages.contentY > 320
                 }
                 onPickAction: (action, argument) => pane.doAction(action, argument)
+                onViewImage: (guid) => pane.imageRequested(guid)
                 TapHandler {
                     acceptedButtons: Qt.LeftButton
                     onDoubleTapped: if (parent.type === "message" || parent.type === "pending") pane.pick(parent.index)
@@ -706,15 +712,21 @@ Rectangle {
                     anchors.rightMargin: 10
                     spacing: 10
                     Text {
+                        Layout.maximumWidth: parent.width * 0.4
+                        elide: Text.ElideRight
+                        maximumLineCount: 1
                         text: pane.editing ? qsTr("Editing") : pane.replyTo ? qsTr("Replying to %1").arg(pane.replyTo.sender) : ""
                         color: theme.muted
                         font.family: theme.font
                         font.pixelSize: 12
                     }
                     Text {
+                        // One line, however long or many-lined the message is.
                         Layout.fillWidth: true
                         elide: Text.ElideRight
-                        text: pane.editing ? pane.editing.text : pane.replyTo ? pane.replyTo.text : ""
+                        maximumLineCount: 1
+                        textFormat: Text.PlainText
+                        text: (pane.editing ? pane.editing.text : pane.replyTo ? pane.replyTo.text : "").replace(/\s+/g, " ")
                         color: theme.fg2
                         font.family: theme.font
                         font.pixelSize: 12

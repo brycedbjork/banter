@@ -1481,6 +1481,20 @@ void Backend::openAttachment(const QString &guid) {
     });
 }
 
+void Backend::viewAttachment(const QString &guid) {
+    QString mime;
+    for (const QVariantMap &row : m_threadModel->rows())
+        for (const QVariant &value : row.value("attachments").toList())
+            if (value.toMap().value("guid").toString() == guid)
+                mime = value.toMap().value("mime").toString();
+    // Qt reads JPEG, PNG, GIF and WebP; banterd converts the rest (HEIC, TIFF).
+    const bool native = mime == "image/jpeg" || mime == "image/png" || mime == "image/gif" || mime == "image/webp";
+    fetchAttachment(guid, native ? "original" : "jpeg", [this, guid](const QString &path) {
+        if (!path.isEmpty())
+            emit attachmentViewable(guid, QUrl::fromLocalFile(path).toString());
+    });
+}
+
 void Backend::copyText(const QString &text) {
     // The thread shows "Copied" beside the message itself.
     QGuiApplication::clipboard()->setText(text);

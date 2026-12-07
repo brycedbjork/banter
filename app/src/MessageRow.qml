@@ -32,6 +32,7 @@ Item {
     property bool menuAbove: false
     property var actions: ({})
     signal pickAction(string action, var argument)
+    signal viewImage(string guid) // a photo was clicked: show it in the lightbox
 
     readonly property bool isBubble: type === "message" || type === "pending"
     readonly property bool hasLink: type === "message" && !!link && !!link.url
@@ -85,8 +86,10 @@ Item {
                 id: quote
                 x: 10
                 width: parent.width - 10
-                text: "↳ " + row.replyQuote
+                text: "↳ " + (row.replyQuote || "").replace(/\s+/g, " ")
                 elide: Text.ElideRight
+                maximumLineCount: 1
+                textFormat: Text.PlainText
                 color: theme.muted
                 font.family: theme.font
                 font.pixelSize: 12
@@ -100,22 +103,35 @@ Item {
                 required property var modelData
                 anchors.right: row.fromMe ? parent.right : undefined
                 spacing: 4
-                readonly property real shown: Math.min(320, row.maxWidth)
+                // Photos keep their shape, whole: as wide as fits up to 320 px, and
+                // no taller than 360 px (a tall one is narrower instead).
+                // The loaded thumbnail's own shape wins over the Mac's numbers, which
+                // can be the sensor's before rotation.
+                readonly property real aspect: photo.status === Image.Ready && photo.implicitWidth > 0
+                                               ? photo.implicitHeight / photo.implicitWidth
+                                               : attachment.modelData.aspect > 0 ? attachment.modelData.aspect : 0.66
+                readonly property real shown: Math.min(320, row.maxWidth, 360 / aspect)
 
                 Rectangle {
                     visible: attachment.modelData.image
-                    width: attachment.shown
-                    height: Math.round(attachment.shown * Math.min(1.4, attachment.modelData.aspect))
-                    color: theme.deep
+                    width: Math.round(attachment.shown)
+                    height: Math.round(attachment.shown * attachment.aspect)
+                    color: photo.status === Image.Ready ? "transparent" : theme.deep
                     border.color: row.picked ? theme.fg : "transparent"
                     border.width: row.picked ? 2 : 0
                     Image {
+                        id: photo
                         anchors.fill: parent
                         anchors.margins: parent.border.width
                         source: attachment.modelData.thumb || ""
-                        sourceSize: Qt.size(attachment.shown * 2, parent.height * 2)
-                        fillMode: Image.PreserveAspectCrop
+                        sourceSize: Qt.size(720, 720) // a bound; the image keeps its shape
+                        fillMode: Image.PreserveAspectFit
                         asynchronous: true
+                    }
+                    HoverHandler { cursorShape: Qt.PointingHandCursor }
+                    TapHandler {
+                        onTapped: attachment.modelData.video ? backend.openAttachment(attachment.modelData.guid)
+                                                             : row.viewImage(attachment.modelData.guid)
                     }
                     Rectangle {
                         visible: attachment.modelData.video && !!attachment.modelData.thumb

@@ -387,25 +387,45 @@ public final class AXMessagesUI: MessagesUI {
 
     /// The selected conversation's row, in view. The list holds only the rows on screen; for a
     /// selected row scrolled out of view, AXSelectedChildren answers a stand-in that isn't one of
-    /// them and offers no actions, sitting below the list (or above it). So the list is paged
-    /// toward it, a page at a time, at most 15 pages.
+    /// them and offers no actions: placed just below the list when the row is below, with an
+    /// infinite frame when it's above. So the list is paged toward it, a page at a time, and the
+    /// other way if 12 pages don't bring it.
     func selectedConversation() throws -> AXUIElement {
-        try poll(1.5, "the selected conversation") {
-            guard let w = try? mainWindow(), let list = find(w, { identifier($0) == "ConversationList" }) else { return nil }
-            for _ in 0...15 {
-                let rows = children(list)
-                if let row = rows.first(where: { isSelected($0) }) { return row }
-                let selected: [AXUIElement]? = attr(list, kAXSelectedChildrenAttribute)
-                guard let standIn = selected?.first else { return nil }
-                if rows.contains(where: { CFEqual($0, standIn) }) { return standIn }
-                guard let visible = rows.last ?? rows.first, abs(pagedConversations) < 15 else { return nil }
-                let up = (frame(standIn)?.midY ?? .infinity) < (frame(list)?.minY ?? 0)
-                guard AXUIElementPerformAction(visible, (up ? "AXScrollUpByPage" : "AXScrollDownByPage") as CFString) == .success else { return nil }
-                pagedConversations += up ? -1 : 1
-                Thread.sleep(forTimeInterval: 0.3)
-            }
+        let list = try poll(1.5, "the conversation list") { () -> AXUIElement? in
+            guard let w = try? mainWindow() else { return nil }
+            return find(w) { identifier($0) == "ConversationList" }
+        }
+        func inView() -> AXUIElement? {
+            let rows = children(list)
+            if let row = rows.first(where: { isSelected($0) }) { return row }
+            let selected: [AXUIElement]? = attr(list, kAXSelectedChildrenAttribute)
+            if let s = selected?.first, rows.contains(where: { CFEqual($0, s) }) { return s }
             return nil
         }
+        if let row = try? poll(0.5, "the selected conversation", inView) { return row }
+        let selected: [AXUIElement]? = attr(list, kAXSelectedChildrenAttribute)
+        guard let standIn = selected?.first else { throw BanterError("internal", "Messages UI: no conversation is selected") }
+        let y = frame(standIn)?.midY ?? .infinity
+        let above = !y.isFinite || y < (frame(list)?.minY ?? 0)
+        func page(_ up: Bool) -> Bool {
+            let rows = children(list)
+            guard let row = up ? rows.first : rows.last,
+                  AXUIElementPerformAction(row, (up ? "AXScrollUpByPage" : "AXScrollDownByPage") as CFString) == .success else { return false }
+            pagedConversations += up ? -1 : 1
+            Thread.sleep(forTimeInterval: 0.3)
+            return true
+        }
+        for up in [above, !above] {
+            var moved = 0
+            while moved < 12 {
+                if let row = inView() { return row }
+                guard page(up) else { break }
+                moved += 1
+            }
+            if let row = inView() { return row }
+            for _ in 0..<moved { _ = page(!up) }
+        }
+        throw BanterError("internal", "Messages UI: the selected conversation isn't in the list")
     }
 
     public func selectedConversationActions() throws -> [String] { actionNames(try selectedConversation()) }
@@ -419,7 +439,8 @@ public final class AXMessagesUI: MessagesUI {
         guard pagedConversations != 0, let w = try? mainWindow(), let list = find(w, { identifier($0) == "ConversationList" }) else { return }
         let back = pagedConversations > 0 ? "AXScrollUpByPage" : "AXScrollDownByPage"
         for _ in 0..<abs(pagedConversations) {
-            guard let row = children(list).first else { return }
+            let rows = children(list)
+            guard let row = pagedConversations > 0 ? rows.first : rows.last else { return }
             _ = AXUIElementPerformAction(row, back as CFString)
             Thread.sleep(forTimeInterval: 0.2)
         }

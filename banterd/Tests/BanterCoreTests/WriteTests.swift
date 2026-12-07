@@ -39,7 +39,10 @@ final class FakeRich: RichActions {
         let k = Int64(Reactions.kinds.firstIndex(of: kind)!)
         try fixture.message(chat.guid, .init(text: "reacted", fromMe: true, assocGUID: "p:\(part)/\(guid)", assocType: (remove ? 3000 : 2000) + k))
     }
+    /// The next replies fail as Messages' window does before anything is typed.
+    var replyFailures: [BanterError] = []
     func reply(_ chat: ChatTarget, guid: String, part: Int, text: String, hint: MessageHint?) throws {
+        if !replyFailures.isEmpty { calls.append("reply failed"); throw replyFailures.removeFirst() }
         calls.append("reply"); hints.append(hint)
         try fixture.message(chat.guid, .init(text: text, fromMe: true, threadGUID: guid, threadPart: "\(part):0:1"))
     }
@@ -209,6 +212,28 @@ final class WriteTests: XCTestCase {
 
         XCTAssertEqual(try w.setTyping(chat: c.adaChat, on: true)["state"]?.string, "best_effort")
         XCTAssertEqual(rich.calls, ["react love", "reply", "edit", "unsend", "markRead", "typing true"])
+    }
+
+    func testARetryRunsAgainWhenNothingWasSent() throws {
+        let f = try Fixture()
+        let c = try f.standardCast()
+        let theirs = try f.message(c.adaChat, .init(text: "dinner?", sender: c.ada))
+        let rich = FakeRich(f)
+        rich.replyFailures = [BanterError("internal", "find the selected bubble: Messages UI: not found", reason: "not_sent")]
+        let w = writes(f, startAgent(f, sender: FakeSender(f), rich: rich))
+        XCTAssertThrowsError(try w.reply(chat: c.adaChat, guid: theirs.guid, part: 0, text: "yes!", clientID: "n-1")) { e in
+            XCTAssertEqual((e as? BanterError)?.reason, "not_sent")
+        }
+        // Nothing went out, so the same client_id tries again rather than getting the failure back.
+        let r = try w.reply(chat: c.adaChat, guid: theirs.guid, part: 0, text: "yes!", clientID: "n-1")
+        XCTAssertEqual(r["state"]?.string, "confirmed")
+        XCTAssertEqual(rich.calls, ["reply failed", "reply"])
+
+        // A failure after typing may have sent it: a retry gets that failure back and does nothing.
+        rich.replyFailures = [BanterError("internal", "press Return in the reply field: Messages UI: refused")]
+        XCTAssertThrowsError(try w.reply(chat: c.adaChat, guid: theirs.guid, part: 0, text: "and you?", clientID: "n-2"))
+        XCTAssertThrowsError(try w.reply(chat: c.adaChat, guid: theirs.guid, part: 0, text: "and you?", clientID: "n-2"))
+        XCTAssertEqual(rich.calls, ["reply failed", "reply", "reply failed"])
     }
 
     func testRichActionsTellTheAgentWhatAPhotoLooksLike() throws {

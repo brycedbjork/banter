@@ -37,6 +37,7 @@ A different Mac (or a rebuilt `chat.db`) has a new `db_id`, and banter drops its
 - **Offline**: banter shows what's saved, retries on the protocol's backoff (1, 2, 4, 8, 16, 30 s), and queues sends. Each write carries a `client_id`, kept with the queued write, so a retry after a dropped connection never sends twice. `x` cancels one that hasn't gone.
 - **Locked**: actions that need the Mac's screen (tapbacks, replies, edits, unsends, mark-as-read) are held and marked as held, then sent when `banterd` says the capability is back. Plain messages still send.
 - **Needs Accessibility**: tapbacks, replies, edits, unsends, mark-as-read and typing drive Messages' window, so `banterd` needs Accessibility on the Mac (System Settings › Privacy & Security › Accessibility › banterd). Until it has it, banterd reports them `no_grant`, banter shows a SETUP banner, and those actions say so instead of being held: unlocking alone wouldn't send them. Reading, plain messages and photos work without it.
+- **Not downloaded on the Mac**: a photo or file Messages on the Mac never fetched (Messages in iCloud synced the message but not the file, or the transfer never started) shows its name and **Download on the Mac** (`d` on the picked message). banterd clicks it in Messages' transcript, which is the only thing that makes Messages fetch it: Downloading… shows until the photo lands, or Messages' own "couldn't download it". It needs what tapbacks need (Accessibility, an unlocked screen) and switches the chat Messages shows on the Mac, so banter never does it by itself when a chat opens.
 - **Not built**: when `banterd` reports a capability as `not_built`, the action says so instead of pretending.
 
 ## Notifications and quick reply
@@ -66,6 +67,7 @@ o.window({ class = "^banter$", title = "^banter · quick reply$" }, { float = tr
 | `1`–`6` | Tapback on the picked message |
 | `r` `c` `e` `u` | Reply, copy, edit, unsend the picked message (`↑` then `e` edits your last one) |
 | `space` | Open the picked message's attachment |
+| `d` | Download the picked message's photo or file on the Mac, when the Mac doesn't have it yet |
 | `x` | Cancel a send that hasn't gone |
 | `esc` | Back to typing; in a narrow window, back to the list |
 | `ctrl r` | Retry the connection now |

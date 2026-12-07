@@ -60,6 +60,8 @@ int deadlineSeconds(const QString &method) {
         return 15;
     if (method == "chat.create")
         return 20;
+    if (method == "attachment.download")
+        return 60;
     return 10;
 }
 
@@ -747,6 +749,7 @@ QList<QVariantMap> Backend::threadRows() const {
                 else if (m_live)
                     fetchAttachment(attachmentGuid, "thumb");
             }
+            const QString macDownload = available ? QString() : m_macDownloads.value(attachmentGuid);
             QString label = a.value("name").toString();
             if (a.value("is_voice").toBool())
                 label = tr("Voice message · %1").arg(durationText(a.value("duration").toDouble()));
@@ -757,9 +760,15 @@ QList<QVariantMap> Backend::threadRows() const {
                                        {"size", formatSize(qint64(a.value("size").toDouble()))},
                                        // Photos and videos show alone, as in Messages; other files
                                        // keep their size under the name.
-                                       {"caption", !available ? tr("Not downloaded on the Mac yet")
-                                                   : (image || video) ? QString()
-                                                                      : formatSize(qint64(a.value("size").toDouble()))},
+                                       {"caption", macDownload == "downloading" ? tr("Downloading on the Mac…")
+                                                   : !macDownload.isEmpty()     ? macDownload
+                                                   : !available                 ? tr("Not downloaded on the Mac yet")
+                                                   : (image || video)           ? QString()
+                                                                                : formatSize(qint64(a.value("size").toDouble()))},
+                                       // Download on the Mac is offered while it isn't there
+                                       // and isn't on its way.
+                                       {"downloadable", !available && macDownload != "downloading"},
+                                       {"downloading", macDownload == "downloading"},
                                        {"mime", mime},
                                        {"image", image || video},
                                        {"video", video},
@@ -1350,6 +1359,57 @@ QString Backend::attachFile() {
     }
     if (!m_picker->open(tr("Attach a file")))
         return tr("No file picker: xdg-desktop-portal isn't answering.");
+    return {};
+}
+
+QString Backend::missingAttachment(const QString &messageGuid) const {
+    const QJsonObject message = m_store->message(messageGuid);
+    const QJsonArray unsent = message.value("unsent_parts").toArray();
+    for (const auto &value : message.value("parts").toArray()) {
+        const QJsonObject part = value.toObject();
+        if (part.value("kind").toString() != "attachment" || unsent.contains(part.value("index")))
+            continue;
+        const QJsonObject a = part.value("attachment").toObject();
+        if (!a.value("available").toBool(true))
+            return a.value("guid").toString();
+    }
+    return {};
+}
+
+QString Backend::downloadAttachment(const QString &guid) {
+    if (guid.isEmpty() || m_macDownloads.value(guid) == "downloading")
+        return {};
+    const QString state = capability("attachment.download");
+    if (state == "locked")
+        return tr("%1's screen is locked. Unlock it to download this.").arg(m_config.host);
+    if (state == "offline")
+        return tr("Not connected to %1.").arg(m_config.host);
+    if (state != "ok" && state != "unknown")
+        return explainCapability("attachment.download");
+    m_macDownloads[guid] = "downloading";
+    rebuildThread();
+    const QJsonObject params{{"attachment", guid}, {"client_id", QUuid::createUuid().toString(QUuid::WithoutBraces)}};
+    m_connection->request("attachment.download", params,
+                          [this, guid](const QJsonValue &result, const RpcError &error) {
+                              if (error.isNull()) {
+                                  const QJsonObject message = result.toObject().value("message").toObject();
+                                  if (!message.isEmpty())
+                                      m_store->upsertMessage(message);
+                                  m_macDownloads.remove(guid);
+                              } else if (error.kind == "unconfirmed" && error.data.value("reason").toString() == "download_failed") {
+                                  m_macDownloads[guid] = tr("Messages on %1 couldn't download it").arg(m_config.host);
+                              } else if (error.kind == "unconfirmed") {
+                                  m_macDownloads[guid] = tr("Messages on %1 didn't finish downloading it").arg(m_config.host);
+                              } else if (error.kind == "unavailable") {
+                                  m_macDownloads[guid] = capability("attachment.download") == "locked"
+                                      ? tr("%1's screen is locked").arg(m_config.host)
+                                      : explainCapability("attachment.download");
+                              } else {
+                                  m_macDownloads[guid] = error.message.isEmpty() ? error.kind : error.message;
+                              }
+                              rebuildThread();
+                          },
+                          (deadlineSeconds("attachment.download") + 15) * 1000);
     return {};
 }
 

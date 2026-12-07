@@ -93,7 +93,7 @@ int main(int argc, char *argv[]) {
         size = QSize(620, 1000);
     else if (scenario != "main")
         size = QSize(900, 620);
-    if (scenario == "quickreply" || scenario == "links")
+    if (scenario == "quickreply" || scenario == "links" || scenario == "download")
         size = QSize(1270, 1000);
     if (parser.isSet(sizeOption)) {
         const QStringList wh = parser.value(sizeOption).split('x');
@@ -158,6 +158,14 @@ int main(int argc, char *argv[]) {
         }
     } else if (scenario == "links") {
         open("iMessage;+;climb");
+    } else if (scenario == "download") {
+        // A photo the Mac never downloaded, picked: Download on the Mac, with its key.
+        open("iMessage;+;climb");
+        const QList<QVariantMap> rows = backend.threadModel()->rows();
+        for (int i = 0; i < rows.size(); ++i)
+            for (const QVariant &a : rows.at(i).value("attachments").toList())
+                if (a.toMap().value("guid") == "att-lake")
+                    QMetaObject::invokeMethod(thread, "pick", Q_ARG(QVariant, i));
     } else if (scenario == "actions") {
         open(maya);
         pick("leaving at 6:30 tonight, I'll pick you up");

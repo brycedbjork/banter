@@ -21,6 +21,7 @@ public final class Writes {
 
     public static let deadlines: [String: TimeInterval] = [
         "send.text": 15, "send.file": 60, "chat.create": 20, "react": 10, "reply": 15, "edit": 10, "unsend": 10, "chat.markRead": 10,
+        "attachment.download": 60,
     ]
 
     // MARK: dedupe
@@ -400,6 +401,33 @@ public final class Writes {
                     """, [.int(chatRowID)]) ?? 0
                 guard unread == 0 else { return nil }
                 return .object([("state", .string("confirmed")), ("chat", try s.chat(guid: chat) ?? .null)])
+            }
+        }
+    }
+
+    /// Has Messages download an attachment the Mac doesn't have yet, and answers once chat.db
+    /// shows it transferred (state 5) and its file is readable. One already on the Mac answers at
+    /// once without touching Messages.
+    public func downloadAttachment(guid: String, clientID: String) throws -> JSON {
+        try once(clientID, method: "attachment.download") {
+            let store = try openStore()
+            guard let place = try store.attachmentPlace(guid: guid) else { throw BanterError.notFound("no attachment \(guid)") }
+            func done(_ s: MessageStore, _ p: MessageStore.AttachmentPlace) throws -> JSON {
+                .object([("state", .string("confirmed")), ("attachment", .string(guid)), ("message", try s.message(guid: p.message) ?? .null)])
+            }
+            if place.available { return try done(store, place) }
+            guard let chat = place.chat else { throw BanterError.notFound("attachment \(guid) isn't in a chat") }
+            try requireCapability("attachment.download")
+            let (t, _) = try target(store, chat: chat)
+            _ = try agent.call("attachment.download", .object([("chat", t.json), ("guid", .string(place.message)), ("part", .int(Int64(place.part))),
+                                                               ("name", .str(place.name))]), timeout: 45)
+            return try wait("attachment.download") { s in
+                guard let p = try s.attachmentPlace(guid: guid) else { return nil }
+                if p.transferState == 6 {
+                    throw BanterError("unconfirmed", "Messages couldn't download the attachment", reason: "download_failed")
+                }
+                guard p.transferState == 5, p.available else { return nil }
+                return try done(s, p)
             }
         }
     }

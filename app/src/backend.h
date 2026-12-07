@@ -157,6 +157,12 @@ public:
     Q_INVOKABLE QVariantMap messageActions(const QString &guid) const;
     Q_INVOKABLE QString lastEditable() const;
     Q_INVOKABLE void openAttachment(const QString &guid);
+    // Has Messages on the Mac download a photo or file it doesn't have yet.
+    // Not queued behind sends: it answers here, and the attachment's caption
+    // says Downloading… until the photo lands or Messages says it can't.
+    Q_INVOKABLE QString downloadAttachment(const QString &guid);
+    // The first attachment of a message the Mac doesn't have, or empty.
+    Q_INVOKABLE QString missingAttachment(const QString &messageGuid) const;
     // Fetches a photo at full size for the lightbox; attachmentViewable says where.
     Q_INVOKABLE void viewAttachment(const QString &guid);
     Q_INVOKABLE void copyText(const QString &text);
@@ -289,6 +295,8 @@ private:
         QList<std::function<void(const QString &)>> waiters;
     };
     mutable QHash<QString, Download> m_downloads; // guid|variant -> download
+    // attachment guid -> "downloading", or why Messages on the Mac couldn't.
+    QHash<QString, QString> m_macDownloads;
 
     QTimer m_rebuild;
     QTimer m_ticker;

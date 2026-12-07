@@ -59,6 +59,24 @@ final class FakeRich: RichActions {
     func compose(to handles: [String], text: String, allowSMS: Bool, dryRun: Bool) throws -> ComposeOutcome {
         throw BanterError("unavailable", "not here", reason: "not_built")
     }
+    /// Messages fetching the file: it lands in Attachments and the row turns to state 5, or 6.
+    var downloadFails = false
+    func download(_ chat: ChatTarget, guid: String, part: Int, name: String?) throws {
+        calls.append("download \(part) \(name ?? "")")
+        let aguid = try fixture.db.query("""
+            SELECT a.guid FROM attachment a JOIN message_attachment_join j ON j.attachment_id = a.ROWID JOIN message m ON m.ROWID = j.message_id
+            WHERE m.guid = ? AND a.transfer_name = ?
+            """, [.text(guid), .text(name ?? "")]).first?.string("guid") ?? ""
+        if downloadFails {
+            _ = try fixture.db.query("UPDATE attachment SET transfer_state = 6 WHERE guid = ?", [.text(aguid)])
+            return
+        }
+        let dir = fixture.root + "/Library/Messages/Attachments/cd/\(aguid)"
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        try Fixture.fakeJPEG("downloaded").write(to: URL(fileURLWithPath: dir + "/" + (name ?? "x")))
+        _ = try fixture.db.query("UPDATE attachment SET transfer_state = 5, filename = ? WHERE guid = ?",
+                                 [.text("~/Library/Messages/Attachments/cd/\(aguid)/\(name ?? "x")"), .text(aguid)])
+    }
 }
 
 final class WriteTests: XCTestCase {
@@ -189,6 +207,63 @@ final class WriteTests: XCTestCase {
 
         XCTAssertEqual(try w.setTyping(chat: c.adaChat, on: true)["state"]?.string, "best_effort")
         XCTAssertEqual(rich.calls, ["react love", "reply", "edit", "unsend", "markRead", "typing true"])
+    }
+
+    func testAttachmentDownloadConfirmsTheFile() throws {
+        let f = try Fixture()
+        let c = try f.standardCast()
+        let m = try f.message(c.adaChat, .init(text: "look", sender: c.ada))
+        try f.attach(m.rowid, guid: "A-ON", name: "IMG_0001.HEIC", mime: "image/heic", uti: "public.heic", data: Fixture.fakeJPEG("here"))
+        try f.attach(m.rowid, guid: "A-OFF", name: "IMG_0002.HEIC", mime: "image/heic", uti: "public.heic", data: nil, transferState: 0)
+        let rich = FakeRich(f)
+        let w = writes(f, startAgent(f, sender: FakeSender(f), rich: rich))
+
+        // Already on the Mac: answered without touching Messages.
+        let here = try w.downloadAttachment(guid: "A-ON", clientID: "d-1")
+        XCTAssertEqual(here["state"]?.string, "confirmed")
+        XCTAssertTrue(rich.calls.isEmpty)
+
+        let before = try f.store().message(guid: m.guid)
+        XCTAssertEqual(before?["parts"]?[2]?["attachment"]?["available"]?.bool, false)
+        let r = try w.downloadAttachment(guid: "A-OFF", clientID: "d-2")
+        XCTAssertEqual(r["state"]?.string, "confirmed")
+        XCTAssertEqual(r["attachment"]?.string, "A-OFF")
+        XCTAssertEqual(r["message"]?["parts"]?[2]?["attachment"]?["available"]?.bool, true)
+        XCTAssertEqual(rich.calls, ["download 2 IMG_0002.HEIC"])
+        // A repeat answers as the first did.
+        XCTAssertEqual(try w.downloadAttachment(guid: "A-OFF", clientID: "d-2")["state"]?.string, "confirmed")
+        XCTAssertEqual(rich.calls.count, 1)
+
+        XCTAssertThrowsError(try w.downloadAttachment(guid: "nope", clientID: "d-3")) { e in
+            XCTAssertEqual((e as? BanterError)?.kind, "not_found")
+        }
+    }
+
+    func testAttachmentDownloadFailsAndLocked() throws {
+        let f = try Fixture()
+        let c = try f.standardCast()
+        let m = try f.message(c.adaChat, .init(sender: c.ada))
+        try f.attach(m.rowid, guid: "A-X", name: "IMG_0003.HEIC", mime: "image/heic", uti: "public.heic", data: nil, transferState: 0)
+        let rich = FakeRich(f)
+        rich.downloadFails = true
+        let w = writes(f, startAgent(f, sender: FakeSender(f), rich: rich))
+        XCTAssertThrowsError(try w.downloadAttachment(guid: "A-X", clientID: "x-1")) { e in
+            XCTAssertEqual((e as? BanterError)?.kind, "unconfirmed")
+            XCTAssertEqual((e as? BanterError)?.reason, "download_failed")
+        }
+
+        let g = try Fixture()
+        let gc = try g.standardCast()
+        let gm = try g.message(gc.adaChat, .init(sender: gc.ada))
+        try g.attach(gm.rowid, guid: "A-L", name: "IMG_0004.HEIC", mime: "image/heic", uti: "public.heic", data: nil, transferState: 0)
+        let locked = SessionState(onConsole: true, screenLocked: true, messagesRunning: true, accessibilityTrusted: true, automation: .granted)
+        let lrich = FakeRich(g)
+        let lw = writes(g, startAgent(g, sender: FakeSender(g), rich: lrich, session: locked))
+        XCTAssertThrowsError(try lw.downloadAttachment(guid: "A-L", clientID: "l-1")) { e in
+            XCTAssertEqual((e as? BanterError)?.kind, "unavailable")
+            XCTAssertEqual((e as? BanterError)?.reason, "locked")
+        }
+        XCTAssertTrue(lrich.calls.isEmpty)
     }
 
     func testMessagesRulesAreRefusedBeforeActing() throws {

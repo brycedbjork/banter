@@ -173,6 +173,10 @@ Rectangle {
             backend.copyText(a.text)
             flash(row.guid, qsTr("Copied"))
             focusComposer() // done with the message
+        } else if (action === "download") {
+            const missing = backend.missingAttachment(row.guid)
+            if (!missing) error = qsTr("Everything in this message is on the Mac.")
+            else error = backend.downloadAttachment(missing)
         } else if (action === "open") {
             if (row.attachments.length) {
                 const first = row.attachments[0]
@@ -579,6 +583,7 @@ Rectangle {
                 }
                 onPickAction: (action, argument) => pane.doAction(action, argument)
                 onViewImage: (guid) => pane.imageRequested(guid)
+                onDownloadRequested: (guid) => { const error = backend.downloadAttachment(guid); if (error) pane.toast(error) }
                 TapHandler {
                     acceptedButtons: Qt.LeftButton
                     onDoubleTapped: if (parent.type === "message" || parent.type === "pending") pane.pick(parent.index)
@@ -654,6 +659,7 @@ Rectangle {
                 else if (event.text === "e") { pane.doAction("edit") }
                 else if (event.text === "u") { pane.doAction("unsend") }
                 else if (event.text === "c" || event.text === "y") { pane.doAction("copy") }
+                else if (event.text === "d") { pane.doAction("download") }
                 else if (event.key === Qt.Key_Space) { pane.doAction("open") }
                 else if (event.text === "?") { pane.helpRequested() }
                 else if (event.text === "/") { pane.searchRequested(false) }

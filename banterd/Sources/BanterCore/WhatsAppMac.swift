@@ -355,6 +355,8 @@ public final class AXWhatsApp: WhatsAppDriver {
         guard let table = try? poll(3, "the chat's messages not found", { transcript(w) }) else {
             throw BanterError("internal", "WhatsApp UI: the chat's messages not found")
         }
+        // A chat just opened fills its bubbles in a moment later.
+        _ = try? poll(2.5, "no bubbles") { bubbles(table).contains { bubbleMatches($0, h) } ? true : nil }
         for page in 0...8 {
             let hits = bubbles(table).filter { bubbleMatches($0, h) }
             if hits.count > h.fromEnd {

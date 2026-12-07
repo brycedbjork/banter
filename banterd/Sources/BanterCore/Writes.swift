@@ -151,6 +151,28 @@ public final class Writes {
         }
     }
 
+    /// Sends a staged file to a WhatsApp chat: agent pastes it into the chat's composer, which
+    /// opens WhatsApp's send editor for that chat, and presses Send there. Confirmed by a from-me
+    /// photo, video or document row in the chat (a document of the same size).
+    public func sendWhatsAppFile(chat: String, path: String, size: Int64, clientID: String) throws -> JSON {
+        try once(clientID, method: "send.file") {
+            let wa = try whatsApp()
+            let target = try wa.sendTarget(chat: chat)
+            let since = try wa.maxPK()
+            var params = target.json.object ?? []
+            params.append(("path", .string(path)))
+            _ = try agent.call("whatsapp.send.file", .object(params), timeout: 60)
+            let document = !Self.isPhotoOrVideo(path)
+            return try waWait("send.file") { try wa.sentMediaRow(chat: chat, since: since, document: document, size: size).map(confirmed) }
+        }
+    }
+
+    /// WhatsApp sends these as a photo or video (re-encoded); anything else as a document.
+    static func isPhotoOrVideo(_ path: String) -> Bool {
+        ["jpg", "jpeg", "png", "heic", "heif", "gif", "webp", "tif", "tiff", "bmp", "mov", "mp4", "m4v", "3gp"]
+            .contains((path as NSString).pathExtension.lowercased())
+    }
+
     func whatsApp() throws -> WhatsAppStore {
         guard let wa = try openWhatsApp() else { throw BanterError.notFound("this Mac has no WhatsApp store") }
         return wa
@@ -292,8 +314,12 @@ public final class Writes {
         guard !safe.isEmpty, safe != ".", safe != "..", size >= 0, size <= 2 << 30, sha256.count == 64 else {
             throw BanterError.bad("bad name, size or sha256")
         }
-        let store = try openStore()
-        guard try store.chatExists(chat) else { throw BanterError.notFound("no chat \(chat)") }
+        if WhatsAppID.isWhatsApp(chat) {
+            _ = try whatsApp().sendTarget(chat: chat) // refuses what can't be sent before the upload
+        } else {
+            let store = try openStore()
+            guard try store.chatExists(chat) else { throw BanterError.notFound("no chat \(chat)") }
+        }
         try BanterPaths.ensureDirectory(paths.outbox, mode: 0o700)
         let dir = paths.outbox + "/" + clientID
         try BanterPaths.ensureDirectory(dir, mode: 0o700)
@@ -342,7 +368,8 @@ public final class Writes {
     }
 
     public func sendStagedFile(chat: String, path: String, name: String, size: Int64, clientID: String) throws -> JSON {
-        try once(clientID, method: "send.file") {
+        if WhatsAppID.isWhatsApp(chat) { return try sendWhatsAppFile(chat: chat, path: path, size: size, clientID: clientID) }
+        return try once(clientID, method: "send.file") {
             let store = try openStore()
             let (t, chatRowID) = try target(store, chat: chat)
             let since = try store.maxRowID()

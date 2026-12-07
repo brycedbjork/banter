@@ -866,6 +866,26 @@ public final class WhatsAppStore {
     }
 
     /// A from-me row in that chat with that text, newer than `since`.
+    /// A from-me photo, video or document sent to the chat after `since`; a document's size
+    /// must be the file's (WhatsApp re-encodes photos and videos, so theirs differ).
+    public func sentMediaRow(chat id: String, since: Int64, document: Bool, size: Int64) throws -> JSON? {
+        guard let j = WhatsAppID.jid(chat: id) else { return nil }
+        for r in try db.query("""
+            SELECT m.Z_PK AS pk, m.ZMESSAGETYPE AS type, \(icol("ZFILESIZE")) AS size FROM ZWAMESSAGE m
+            JOIN ZWACHATSESSION s ON s.Z_PK = m.ZCHATSESSION LEFT JOIN ZWAMEDIAITEM i ON i.Z_PK = m.ZMEDIAITEM
+            WHERE s.ZCONTACTJID = ? AND m.Z_PK > ? AND m.ZISFROMME = 1 AND m.ZMEDIAITEM IS NOT NULL ORDER BY m.Z_PK
+            """, [.text(j), .int(since)]) {
+            let type = r.int("type") ?? 0
+            if document {
+                guard type == 8, r.int("size").map({ $0 == size || $0 == 0 }) ?? true else { continue }
+            } else {
+                guard [1, 2, 8, 11, 13, 23, 43].contains(type) else { continue }
+            }
+            if let pk = r.int("pk") { return try messages(pks: [pk]).first }
+        }
+        return nil
+    }
+
     public func sentRow(chat id: String, text: String, since: Int64) throws -> JSON? {
         guard let j = WhatsAppID.jid(chat: id) else { return nil }
         let want = text.trimmingCharacters(in: .whitespacesAndNewlines)

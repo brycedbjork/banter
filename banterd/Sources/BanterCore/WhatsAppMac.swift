@@ -86,6 +86,28 @@ public final class AXWhatsApp: WhatsAppDriver {
         return nil
     }
 
+    /// Windows holding one chat of their own (WhatsApp names their content Chat_Window). While
+    /// its main window shows no chat, WhatsApp sometimes opens a send link in one of these.
+    func chatWindows() -> [AXUIElement] {
+        guard let pid else { return [] }
+        let all: [AXUIElement] = attr(AXUIElementCreateApplication(pid), kAXWindowsAttribute) ?? []
+        return all.filter { w in chatList(w) == nil && find(w, limit: 60, { identifier($0) == "Chat_Window" }) != nil }
+    }
+
+    /// Closes a chat window banterd's link opened: its close button, pressed again if it's
+    /// still there (WhatsApp ignores it while the window is still settling).
+    func closeChatWindow(_ w: AXUIElement) {
+        for attempt in 0..<3 {
+            let button: AXUIElement? = attr(w, kAXCloseButtonAttribute)
+                ?? children(w).first { (attr($0, kAXSubroleAttribute) as String?) == (kAXCloseButtonSubrole as String) }
+            guard let button else { break }
+            if attempt > 0 { Thread.sleep(forTimeInterval: 0.5) }
+            _ = AXUIElementPerformAction(button, kAXPressAction as CFString)
+            if (try? poll(1.5, "the chat window didn't close") { chatWindows().contains(where: { CFEqual($0, w) }) ? nil : true }) != nil { return }
+        }
+        log("whatsapp: couldn't close the chat window a link opened")
+    }
+
     func chatList(_ w: AXUIElement) -> AXUIElement? {
         find(w, limit: 400) { role($0) == kAXGroupRole && label($0) == "List of chats" }
     }
@@ -256,6 +278,8 @@ public final class AXWhatsApp: WhatsAppDriver {
     func withChat<T>(_ target: WhatsAppTarget, _ body: (AXUIElement) throws -> T) throws -> T {
         var w = try beforeSending { try window() }
         let before = header(w)
+        let windowsBefore = chatWindows()
+        var opened: AXUIElement? // a chat window the link opened, closed afterwards
         var pages = 0
         if let group = target.group {
             if !isTarget(before, target) { pages = try beforeSending { try openGroup(group, w) } }
@@ -266,15 +290,30 @@ public final class AXWhatsApp: WhatsAppDriver {
         }
         defer {
             cancelOverlays()
-            if let win = try? window() { w = win }
-            restore(before, w, pages: pages)
+            if let opened {
+                closeChatWindow(opened)
+            } else {
+                if let win = try? window() { w = win }
+                restore(before, w, pages: pages)
+            }
         }
         _ = try beforeSending {
             try poll(6, "the chat didn't open") { () -> String? in
-                guard let win = try? window() else { return nil }
-                w = win
-                let h = header(win)
-                return isTarget(h, target) ? h : nil
+                if let win = try? window() {
+                    w = win
+                    let h = header(win)
+                    if isTarget(h, target) { return h }
+                }
+                // A one-to-one chat the link opened in a window of its own.
+                guard target.group == nil else { return nil }
+                for cw in chatWindows() {
+                    let h = header(cw)
+                    guard isTarget(h, target) else { continue }
+                    w = cw
+                    if !windowsBefore.contains(where: { CFEqual($0, cw) }) { opened = cw }
+                    return h
+                }
+                return nil
             }
         }
         return try body(w)
@@ -313,6 +352,92 @@ public final class AXWhatsApp: WhatsAppDriver {
             let field = try composerOrRefuse(w)
             if dryRun { return }
             try typeAndSend(field, text)
+        }
+    }
+
+    // MARK: files
+
+    /// The clipboard as it was, every item and type, so it can be put back.
+    func savePasteboard(_ pb: NSPasteboard) -> [[(NSPasteboard.PasteboardType, Data)]] {
+        (pb.pasteboardItems ?? []).map { item in item.types.compactMap { t in item.data(forType: t).map { (t, $0) } } }
+    }
+
+    func restorePasteboard(_ pb: NSPasteboard, _ saved: [[(NSPasteboard.PasteboardType, Data)]]) {
+        pb.clearContents()
+        let items = saved.map { pairs -> NSPasteboardItem in
+            let item = NSPasteboardItem()
+            for (t, d) in pairs { item.setData(d, forType: t) }
+            return item
+        }
+        if !items.isEmpty { pb.writeObjects(items) }
+    }
+
+    /// The send editor's recipient must be the chat banterd opened: your own chat's chip says
+    /// "You"; another's names the chat as its header does (or its first word).
+    func chipNamesChat(_ chip: String, header: String?, _ t: WhatsAppTarget) -> Bool {
+        let c = Self.clean(chip)
+        guard !c.isEmpty else { return false }
+        if t.isSelf { return c == "You" || header?.hasPrefix(c) == true }
+        guard let h = header.map(Self.clean) else { return false }
+        return c == h || h.hasPrefix(c + " ")
+    }
+
+    func discardEditor() {
+        if let back = findInApp(limit: 3000, { identifier($0) == "MultiSend_BackButton" }) {
+            _ = AXUIElementPerformAction(back, kAXPressAction as CFString)
+            Thread.sleep(forTimeInterval: 0.5)
+        }
+    }
+
+    /// Pastes the file into the chat's empty composer (Edit › Paste, with the file on the
+    /// clipboard for a moment and the clipboard put back right after), which opens WhatsApp's
+    /// send editor for that chat, checks the editor names that chat, and presses its Send.
+    public func sendFile(_ target: WhatsAppTarget, path: String, dryRun: Bool) throws {
+        try withChat(target) { w in
+            let field = try composerOrRefuse(w)
+            let header = self.header(w)
+            let send = try beforeSending { () -> AXUIElement in
+                _ = AXUIElementSetAttributeValue(field, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+                Thread.sleep(forTimeInterval: 0.3)
+                guard let paste = menuItem("paste") ?? menuItem("paste:") else {
+                    throw BanterError("internal", "WhatsApp UI: Edit › Paste not found")
+                }
+                let pb = NSPasteboard.general
+                let saved = savePasteboard(pb)
+                pb.clearContents()
+                pb.writeObjects([URL(fileURLWithPath: path) as NSURL])
+                let pressed = AXUIElementPerformAction(paste, kAXPressAction as CFString)
+                // WhatsApp reads the file from the clipboard after its editor opens: put the
+                // clipboard back only once it has had time to (sooner, and Send sends nothing).
+                let editor = try? poll(5, "the send editor didn't open") {
+                    findInApp(limit: 3000) { identifier($0) == "WAMultiSendBottomBarView_SendButton" }
+                }
+                if editor != nil { Thread.sleep(forTimeInterval: 1.5) }
+                restorePasteboard(pb, saved)
+                guard pressed == .success, let editor else {
+                    discardEditor()
+                    throw BanterError("internal", "WhatsApp UI: the send editor didn't open (\(pressed.rawValue))")
+                }
+                let chips = allInApp(limit: 3000) { identifier($0).hasPrefix("WAMultiSendBottomBarView_AudienceSelector") && role($0) == kAXButtonRole }
+                guard chips.count == 1, chipNamesChat(label(chips[0]), header: header, target) else {
+                    discardEditor()
+                    throw BanterError("internal", "WhatsApp UI: the send editor names \(chips.count) recipients, not this chat")
+                }
+                return editor
+            }
+            if dryRun { discardEditor(); return }
+            let r = AXUIElementPerformAction(send, kAXPressAction as CFString)
+            guard r == .success else {
+                discardEditor()
+                throw BanterError("internal", "WhatsApp UI: couldn't press Send (\(r.rawValue))", reason: "not_sent")
+            }
+            // Still open: it didn't take the press. Discarding it sends nothing.
+            if (try? poll(5, "the send editor didn't close") {
+                findInApp(limit: 3000) { identifier($0) == "WAMultiSendBottomBarView_SendButton" } == nil ? true : nil
+            }) == nil {
+                discardEditor()
+                throw BanterError("internal", "WhatsApp UI: the send editor didn't take Send", reason: "not_sent")
+            }
         }
     }
 

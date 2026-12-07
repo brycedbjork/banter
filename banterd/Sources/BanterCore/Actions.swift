@@ -50,7 +50,7 @@ public enum Capability {
     /// its transcript, so they need what the rich actions need.
     public static let richMethods = ["chat.create", "react", "reply", "edit", "unsend", "chat.markRead", "typing.set", "attachment.download"]
     /// The WhatsApp writes banterd can do.
-    public static let whatsAppBuiltMethods: Set<String> = ["whatsapp.send.text", "whatsapp.react", "whatsapp.reply", "whatsapp.chat.markRead"]
+    public static let whatsAppBuiltMethods: Set<String> = ["whatsapp.send.text", "whatsapp.send.file", "whatsapp.react", "whatsapp.reply", "whatsapp.chat.markRead"]
     public static let states: Set<String> = ["ok", "locked", "no_grant", "messages_down", "whatsapp_down", "agent_down", "unknown", "not_built"]
 
     public static func all(_ state: String) -> [String: String] {
@@ -207,6 +207,8 @@ public protocol WhatsAppDriver: AnyObject {
     /// Sends text to the target's chat. With dryRun it opens the chat and checks it and its
     /// empty composer, then stops before typing anything.
     func sendText(_ target: WhatsAppTarget, text: String, dryRun: Bool) throws
+    /// Sends a file (a photo, video or document) to the chat; with dryRun, stops before Send and discards it.
+    func sendFile(_ target: WhatsAppTarget, path: String, dryRun: Bool) throws
     /// Adds the emoji as your reaction to the message (replacing the one you had), or takes yours back.
     func react(_ target: WhatsAppTarget, hint: WhatsAppHint, emoji: String, remove: Bool) throws
     /// Sends text quoting the message.
@@ -220,6 +222,7 @@ public final class NotBuiltWhatsApp: WhatsAppDriver {
     public var isBuilt: Bool { false }
     func no() -> BanterError { BanterError("unavailable", "WhatsApp isn't built into this banterd", reason: "not_built") }
     public func sendText(_ target: WhatsAppTarget, text: String, dryRun: Bool) throws { throw no() }
+    public func sendFile(_ target: WhatsAppTarget, path: String, dryRun: Bool) throws { throw no() }
     public func react(_ target: WhatsAppTarget, hint: WhatsAppHint, emoji: String, remove: Bool) throws { throw no() }
     public func reply(_ target: WhatsAppTarget, hint: WhatsAppHint, text: String) throws { throw no() }
     public func markRead(_ target: WhatsAppTarget) throws { throw no() }

@@ -272,6 +272,13 @@ public final class AgentService {
             let t = try str("text"), dry = p["dry_run"]?.bool ?? false
             try sendQueue.sync { try whatsApp.sendText(target, text: t, dryRun: dry) }
             return ok(dry ? [("dry_run", .bool(true))] : [])
+        case "whatsapp.send.file":
+            try require("whatsapp.send.file")
+            guard let target = WhatsAppTarget(json: p) else { throw BanterError.bad("missing phone or group") }
+            let path = try str("path"), dry = p["dry_run"]?.bool ?? false
+            guard FileManager.default.isReadableFile(atPath: path) else { throw BanterError.notFound("no readable file at that path") }
+            try sendQueue.sync { try whatsApp.sendFile(target, path: path, dryRun: dry) }
+            return ok(dry ? [("dry_run", .bool(true))] : [])
         case "whatsapp.react", "whatsapp.reply", "whatsapp.chat.markRead":
             try require(op)
             guard let target = WhatsAppTarget(json: p) else { throw BanterError.bad("missing phone or group") }

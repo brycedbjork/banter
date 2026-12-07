@@ -442,6 +442,12 @@ final class FakeWhatsApp: WhatsAppDriver {
         try onReact(hint, emoji, remove)
     }
     func reply(_ target: WhatsAppTarget, hint: WhatsAppHint, text: String) throws { try onReply(hint, text) }
+    var files: [(WhatsAppTarget, String, Bool)] = []
+    var onSendFile: (WhatsAppTarget, String) throws -> Void = { _, _ in }
+    func sendFile(_ target: WhatsAppTarget, path: String, dryRun: Bool) throws {
+        files.append((target, path, dryRun))
+        if !dryRun { try onSendFile(target, path) }
+    }
     func markRead(_ target: WhatsAppTarget) throws { try onMarkRead(target) }
     init(_ wa: WAFixture, session: Int64, groupSession: Int64? = nil) { self.wa = wa; self.session = session; self.groupSession = groupSession }
     var isBuilt: Bool { true }
@@ -612,6 +618,56 @@ final class WhatsAppServeTests: XCTestCase {
         XCTAssertEqual(read["chat"]?["unread"]?.int, 0)
         _ = try writes.markReadWhatsApp(chat: group, clientID: "m-2")
         XCTAssertEqual(marks, 1)
+    }
+
+    func testSendFileThroughWhatsApp() throws {
+        let f = try Fixture()
+        try f.standardCast()
+        let wa = try WAFixture(f)
+        let w = try wa.cast()
+        let driver = FakeWhatsApp(wa, session: w.selfSession, groupSession: w.groupSession)
+        let agent = agentWith(f, driver)
+        XCTAssertEqual(agent.capabilities()["whatsapp.send.file"], "ok")
+        let writes = Writes(paths: f.paths, agent: agent, clientIDs: ClientIDStore(path: f.paths.clientIDs)) { try f.store() }
+        writes.deadlineScale = 0.2
+        writes.openWhatsApp = { try WhatsAppStore(root: wa.root, contacts: ContactBook(root: f.paths.addressBookRoot), caches: f.paths.caches) }
+        let me = "whatsapp:" + WAFixture.ownLID
+
+        // A photo, uploaded the way the app sends it: WhatsApp re-encodes it, so any size goes.
+        let photo = Data(repeating: 7, count: 3000)
+        driver.onSendFile = { _, path in
+            XCTAssertEqual(FileManager.default.contents(atPath: path), photo)
+            try wa.message(w.selfSession, .init(fromMe: true, type: 1, status: 1, media: .init(mime: "image/jpeg", size: 900)))
+        }
+        XCTAssertEqual(try writes.beginFile(chat: me, name: "beach.png", size: Int64(photo.count), sha256: SHA256.hex(photo), clientID: "f-1")["offset"]?.int, 0)
+        let r = try writes.fileChunk(clientID: "f-1", offset: 0, data: photo)
+        XCTAssertEqual(r["state"]?.string, "confirmed")
+        XCTAssertEqual(r["message"]?["chat"]?.string, me)
+        XCTAssertEqual(driver.files.count, 1)
+        XCTAssertTrue(driver.files[0].0.isSelf)
+        // A retry with the same client_id sends nothing.
+        XCTAssertEqual(try writes.fileChunk(clientID: "f-1", offset: 0, data: photo)["state"]?.string, "confirmed")
+        XCTAssertEqual(driver.files.count, 1)
+
+        // A document to a group: its row must have the file's size.
+        let doc = Data("made-up notes\n".utf8)
+        let group = "whatsapp:" + w.group
+        driver.onSendFile = { t, _ in
+            XCTAssertEqual(t.group, "Lisbon trip")
+            try wa.message(w.groupSession, .init(fromMe: true, type: 8, status: 1, media: .init(mime: "text/plain", size: 999)))
+        }
+        _ = try writes.beginFile(chat: group, name: "notes.txt", size: Int64(doc.count), sha256: SHA256.hex(doc), clientID: "f-2")
+        XCTAssertThrowsError(try writes.fileChunk(clientID: "f-2", offset: 0, data: doc)) { e in
+            XCTAssertEqual((e as? BanterError)?.kind, "unconfirmed", "a document of another size isn't this one")
+        }
+        driver.onSendFile = { _, _ in
+            try wa.message(w.groupSession, .init(fromMe: true, type: 8, status: 1, media: .init(mime: "text/plain", size: Int64(doc.count))))
+        }
+        _ = try writes.beginFile(chat: group, name: "notes.txt", size: Int64(doc.count), sha256: SHA256.hex(doc), clientID: "f-3")
+        XCTAssertEqual(try writes.fileChunk(clientID: "f-3", offset: 0, data: doc)["state"]?.string, "confirmed")
+
+        // A chat banterd can't send to is refused before the upload.
+        XCTAssertThrowsError(try writes.beginFile(chat: "whatsapp:999@s.whatsapp.net", name: "x.txt", size: 1, sha256: String(repeating: "0", count: 64), clientID: "f-4"))
     }
 
     func testSendTextThroughWhatsApp() throws {

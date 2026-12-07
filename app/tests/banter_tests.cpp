@@ -709,7 +709,7 @@ private slots:
         // Offline: a fresh start against an unreachable Mac still shows it all.
         Backend offline(mac.config({"--fail", "ssh: Could not resolve hostname workstation"}));
         offline.notifier()->setEnabled(false);
-        QCOMPARE(offline.chatModel()->count(), 10);
+        QCOMPARE(offline.chatModel()->count(), 12); // 10 Messages chats and 2 WhatsApp ones
         offline.openChat(Maya);
         QVERIFY(offline.threadModel()->count() >= 9);
         offline.start();
@@ -888,6 +888,55 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(backend.heldCount(), 0, 10000);
         QTRY_VERIFY(!backend.locked());
         QTRY_COMPARE(backend.store()->message(guid).value("reactions").toArray().size(), 1);
+    }
+
+    void showsWhatsAppChatsBesideMessages() {
+        const QString lisbon = "whatsapp:120363000000000001@g.us", tomas = "whatsapp:14155550166@s.whatsapp.net";
+        FakeMac mac;
+        Backend backend(mac.config());
+        backend.notifier()->setEnabled(false);
+        backend.start();
+        QVERIFY(waitLive(backend));
+        // One list, newest first, each row saying its network.
+        QTRY_VERIFY(backend.chatModel()->indexOf(lisbon) >= 0);
+        QCOMPARE(backend.chatModel()->get(backend.chatModel()->indexOf(lisbon)).value("service").toString(), QString("WhatsApp"));
+        QCOMPARE(backend.chatModel()->get(backend.chatModel()->indexOf(Maya)).value("service").toString(), QString("iMessage"));
+        QVERIFY(!backend.chatModel()->get(backend.chatModel()->indexOf(lisbon)).value("sms").toBool());
+
+        // Text goes out on WhatsApp, as whatsapp.send.text allows.
+        backend.openChat(lisbon);
+        QTRY_VERIFY(backend.store()->messageCount(lisbon) >= 3);
+        QVERIFY(backend.currentChatInfo().value("subtitle").toString().startsWith("WhatsApp"));
+        QCOMPARE(backend.sendText("see you at the airport"), QString());
+        QTRY_COMPARE_WITH_TIMEOUT(mac.serverMessagesWithText("see you at the airport"), 1, 10000);
+
+        // What banterd hasn't built for WhatsApp says so, and nothing reaches the Mac.
+        const QString guid = backend.store()->messages(lisbon, 50).last().value("guid").toString();
+        QVERIFY(guid.startsWith("whatsapp:"));
+        QCOMPARE(backend.react(guid, 0, "like"), QString("banter can't do this on WhatsApp yet."));
+        QCOMPARE(mac.requests("react").size(), 0);
+        const QVariantMap actions = backend.messageActions(guid);
+        QVERIFY(!actions.value("reactAvailable").toBool());
+        QVERIFY(!actions.value("replyAvailable").toBool());
+        QVERIFY(!actions.value("showEdit").toBool());
+        QVERIFY(!actions.value("showUnsend").toBool());
+        // Opening a WhatsApp chat never asks the Mac to mark it read.
+        backend.openChat(tomas);
+        QTRY_VERIFY(backend.store()->messageCount(tomas) >= 2);
+        QCOMPARE(mac.requests("chat.markRead").size(), 0);
+
+        // WhatsApp closed on the Mac: its sends wait; Messages' still go.
+        mac.inject({{"cmd", "capabilities"}, {"capabilities", QJsonObject{{"whatsapp.send.text", "whatsapp_down"}}}});
+        QTRY_COMPARE(backend.capability("whatsapp.send.text"), QString("whatsapp_down"));
+        backend.openChat(tomas);
+        QCOMPARE(backend.sendText("ferry at 9"), QString());
+        QTRY_COMPARE(backend.heldCount(), 1);
+        QCOMPARE(mac.serverMessagesWithText("ferry at 9"), 0);
+        backend.openChat(Maya);
+        backend.sendText("on my way");
+        QTRY_COMPARE_WITH_TIMEOUT(mac.serverMessagesWithText("on my way"), 1, 10000);
+        mac.inject({{"cmd", "capabilities"}, {"capabilities", QJsonObject{{"whatsapp.send.text", "ok"}}}});
+        QTRY_COMPARE_WITH_TIMEOUT(mac.serverMessagesWithText("ferry at 9"), 1, 10000);
     }
 
     void explainsWhatIsntBuilt() {

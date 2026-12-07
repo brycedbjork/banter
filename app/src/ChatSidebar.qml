@@ -114,6 +114,7 @@ Rectangle {
                 required property string name
                 required property string preview
                 required property bool sms
+                required property string service
                 required property string time
                 required property int unread
                 required property string photo1
@@ -179,11 +180,16 @@ Rectangle {
                         RowLayout {
                             Layout.fillWidth: true
                             spacing: 8
+                            ServiceIcon {
+                                Layout.alignment: Qt.AlignVCenter
+                                service: row.service
+                                color: theme.muted
+                            }
                             Text {
                                 Layout.fillWidth: true
-                                textFormat: Text.StyledText
-                                text: (row.sms ? "<b><font color=\"" + theme.green + "\">SMS</font></b> · " : "")
-                                      + row.preview.replace(/&/g, "&amp;").replace(/</g, "&lt;")
+                                Layout.leftMargin: -2
+                                textFormat: Text.PlainText
+                                text: row.preview
                                 color: row.unread > 0 ? theme.fg : theme.fg2
                                 font.family: theme.font
                                 font.pixelSize: 12

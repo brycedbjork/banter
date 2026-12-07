@@ -150,7 +150,7 @@ Rectangle {
             error = backend.react(row.guid, row.part, argument)
             if (!error) focusComposer()
         } else if (action === "reply") {
-            if (!a.replyAvailable) { error = backend.explainCapability("reply") }
+            if (!a.replyAvailable) { error = a.replyWhyNot }
             else {
                 editing = null
                 replyTo = { guid: row.guid, part: row.part, text: row.text || (row.attachments.length ? qsTr("Photo") : ""),
@@ -397,13 +397,24 @@ Rectangle {
                     font.pixelSize: 14
                     font.bold: true
                 }
-                Text {
+                RowLayout {
                     Layout.fillWidth: true
-                    elide: Text.ElideRight
-                    text: backend.currentChatInfo.subtitle || ""
-                    color: theme.muted
-                    font.family: theme.font
-                    font.pixelSize: 11
+                    spacing: 5
+                    ServiceIcon {
+                        visible: !backend.currentChatInfo.isNew && !!backend.currentChatInfo.service
+                        service: backend.currentChatInfo.service || ""
+                        color: theme.muted
+                        implicitWidth: 11
+                        implicitHeight: 11
+                    }
+                    Text {
+                        Layout.fillWidth: true
+                        elide: Text.ElideRight
+                        text: backend.currentChatInfo.subtitle || ""
+                        color: theme.muted
+                        font.family: theme.font
+                        font.pixelSize: 11
+                    }
                 }
             }
             KeyChip { text: qsTr("ctrl f find"); onClicked: pane.searchRequested(true) }
@@ -793,6 +804,7 @@ Rectangle {
                                 visible: composer.length === 0 && !composer.preeditText
                                 text: pane.composing && backend.recipients.length === 0 ? qsTr("Pick who it's to first")
                                     : backend.currentChatInfo.sms ? qsTr("Text message to %1").arg(backend.currentChatInfo.name || "")
+                                    : backend.currentChatInfo.service === "WhatsApp" ? qsTr("WhatsApp to %1").arg(backend.currentChatInfo.name || "")
                                     : qsTr("iMessage to %1").arg(backend.currentChatInfo.name || "")
                                 color: theme.muted
                                 font: composer.font

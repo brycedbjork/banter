@@ -75,7 +75,7 @@ public final class MCPServer {
                  ("annotations", .object([("readOnlyHint", .bool(true))])),
                  ("inputSchema", schema([]))]),
         .object([("name", .string("send_message")),
-                 ("description", .string("Send a text, or a file by its path on the Mac, through Messages: to an existing conversation, or to one person or several, starting the conversation (a group for several) when there isn't one. Several people who already have a group with exactly them get that group. A WhatsApp chat id (whatsapp:…) sends text through WhatsApp for Mac instead (one-to-one chats and groups, no files). Waits until the message appears in the app's database.")),
+                 ("description", .string("Send a text, or a file by its path on the Mac, through Messages: to an existing conversation, or to one person or several, starting the conversation (a group for several) when there isn't one. Several people who already have a group with exactly them get that group. A WhatsApp chat id (whatsapp:…) sends through WhatsApp for Mac instead (text and files, one-to-one chats and groups). Waits until the message appears in the app's database.")),
                  ("annotations", .object([("readOnlyHint", .bool(false)), ("destructiveHint", .bool(false))])),
                  ("inputSchema", schema([("to", prop("string", "Chat id (Messages or whatsapp:…); or a phone number, email or contact name; several people separated by commas for a group")),
                                          ("text", prop("string", "Text to send")),
@@ -303,10 +303,11 @@ public final class MCPServer {
             let path = a["file_path"]?.string ?? ""
             guard !body.isEmpty || !path.isEmpty else { throw BanterError.bad("give text or file_path") }
             if to.count == 1, WhatsAppID.isWhatsApp(to[0]) {
-                guard path.isEmpty else { throw BanterError("unavailable", "files can't go to WhatsApp yet", reason: "not_built") }
-                let r = try writes.sendWhatsAppText(chat: to[0], text: body, clientID: cid)
-                return text(.object([("chat", .string(to[0])), ("started", .bool(false)), ("sent", .array([
-                    .object([("state", r["state"] ?? .null), ("message", r["message"].map(brief) ?? .null)])]))]))
+                var sent: [JSON] = []
+                if !path.isEmpty { sent.append(try writes.sendLocalFile(chat: to[0], path: path, clientID: cid + "-file")) }
+                if !body.isEmpty { sent.append(try writes.sendWhatsAppText(chat: to[0], text: body, clientID: cid)) }
+                return text(.object([("chat", .string(to[0])), ("started", .bool(false)), ("sent", .array(sent.map { r in
+                    .object([("state", r["state"] ?? .null), ("message", r["message"].map(brief) ?? .null)]) }))]))
             }
             // One chat id, or one person with a conversation already: as before.
             var chat: String?

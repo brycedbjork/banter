@@ -932,6 +932,13 @@ private slots:
         QVERIFY(backend.currentChatInfo().value("subtitle").toString().startsWith("WhatsApp"));
         QCOMPARE(backend.sendText("see you at the airport"), QString());
         QTRY_COMPARE_WITH_TIMEOUT(mac.serverMessagesWithText("see you at the airport"), 1, 10000);
+        // So do files, as whatsapp.send.file allows.
+        const QString photo = mac.dir.path() + "/harbour.png";
+        write(photo, QByteArray(40 * 1024, 'p'));
+        QCOMPARE(backend.sendFile(photo), QString());
+        QTRY_COMPARE_WITH_TIMEOUT(backend.store()->outbox().size(), 0, 15000);
+        QCOMPARE(mac.requests("send.file").last().value("params").toObject().value("chat").toString(), lisbon);
+        QTRY_VERIFY(Store::messageText(backend.store()->messages(lisbon, 1).value(0)) == "harbour.png");
 
         // A tapback key sends WhatsApp's nearest emoji, and the key lights up for it.
         const QString guid = backend.store()->messages(lisbon, 50).last().value("guid").toString();

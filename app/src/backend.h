@@ -302,9 +302,11 @@ private:
     QHash<QString, QString> m_macDownloads;
     QHash<QString, int> m_autoDownloaded; // per chat, since it was last opened
     QHash<QString, int> m_markReadFailures; // per chat, in a row, since it was last opened
+    QHash<QString, QDateTime> m_heldAt; // when banterd last answered "unavailable" for a write
     static constexpr int MarkReadTries = 4;
     static constexpr int MarkReadRetryMs = 4000;
     static constexpr int AutoDownloadPerChat = 12;
+    static constexpr int HeldRetryMs = 5000;
 
     QTimer m_rebuild;
     QTimer m_ticker;

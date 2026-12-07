@@ -364,6 +364,9 @@ class Fake:
         if method in ("send.text", "reply"):
             if p.get("chat") not in self.s["chats"]:
                 raise Err("not_found", "no such chat")
+            # As banterd before it could open groups: a WhatsApp group has no send link.
+            if self.args.no_whatsapp_groups and p["chat"].startswith("whatsapp:") and p["chat"].endswith("@g.us"):
+                raise Err("unavailable", "banterd can't open WhatsApp groups yet", data={"reason": "not_built"})
             extra = {}
             if method == "reply":
                 extra = {"reply_to": {"guid": p["guid"], "part": p.get("part", 0)}}
@@ -715,6 +718,7 @@ def main():
     ap.add_argument("--corrupt-attachments", action="store_true")
     ap.add_argument("--typing")
     ap.add_argument("--download-fails", action="store_true")
+    ap.add_argument("--no-whatsapp-groups", action="store_true")
     ap.add_argument("--fail-writes")  # JSON {method: n}: its first n writes fail as banterd's internal errors do
     ap.add_argument("rest", nargs="*")
     args = ap.parse_args()

@@ -324,8 +324,12 @@ public final class AXWhatsApp: WhatsAppDriver {
 
     func bool(_ el: AXUIElement, _ name: String) -> Bool { (attr(el, name) as Bool?) ?? false }
 
+    /// A label or text with its whitespace collapsed and its comma-separated parts trimmed
+    /// (WhatsApp separates a bubble label's parts with ", ").
     static func flat(_ s: String) -> String {
-        clean(s).components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty }.joined(separator: " ")
+        clean(s).split(separator: ",", omittingEmptySubsequences: false).map {
+            $0.components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty }.joined(separator: " ")
+        }.joined(separator: ",")
     }
 
     /// Whether a bubble's label is the hinted message's: WhatsApp labels a bubble "Your message,
@@ -367,7 +371,11 @@ public final class AXWhatsApp: WhatsAppDriver {
             guard page < 8, AXUIElementPerformAction(table, "AXScrollUpByPage" as CFString) == .success else { break }
             Thread.sleep(forTimeInterval: 0.35)
         }
-        throw BanterError("internal", "WhatsApp UI: the message's bubble not found")
+        // Counts only: how many bubbles, how many of yours, how many with the text.
+        let all = bubbles(table)
+        let mine = all.filter { Self.flat(label($0)).contains(",Sent to ") }.count
+        let texts = all.filter { b in h.text.map { Self.flat(label(b)).contains(Self.flat($0)) } ?? false }.count
+        throw BanterError("internal", "WhatsApp UI: the message's bubble not found (bubbles \(all.count), yours \(mine), with its text \(texts), table children \(children(table).count))")
     }
 
     /// Opens the bubble's menu and presses the item WhatsApp identifies as `id` (reply, react,

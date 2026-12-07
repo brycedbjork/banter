@@ -26,7 +26,7 @@ Each line is one JSON-RPC 2.0 object, UTF-8, ending in `\n`. No line may contain
 | `refused` | -32005 | Messages' own rules forbid it (edit past 15 minutes or 5 edits, unsend past 2 minutes, editing or unsending someone else's message, edit or unsend outside iMessage), or WhatsApp's composer holds a draft (`draft_open`) or the chat has none (`read_only`); `error.data.reason` says which |
 | `unconfirmed` | -32006 | the action was performed but no matching row appeared before the deadline |
 | `cursor_expired` | -32007 | `subscribe`'s cursor can't be replayed (another database, unreadable, or older than 30 days) |
-| `internal` | -32603 | a bug; `error.message` says what |
+| `internal` | -32603 | a bug, or Messages' window didn't do what banterd expected; `error.message` says what. `error.data.reason` is `not_sent` when it failed before anything could reach anyone (the chat or the bubble wasn't found, the reply view never opened) |
 
 ## Identifiers
 
@@ -165,7 +165,7 @@ With `chat`, returns the group photo (for a WhatsApp chat, WhatsApp's own pictur
 
 ## Writes
 
-Every write carries a `client_id` (a UUID the app makes) so a retry after a dropped connection doesn't send twice: `banterd` remembers client ids for a day and answers a repeat with the first result.
+Every write carries a `client_id` (a UUID the app makes) so a retry after a dropped connection doesn't send twice: `banterd` remembers client ids for a day and answers a repeat with the first result. Failures that left nothing done (`bad_request`, `not_found`, `agent_down`, `unavailable`, `refused`, and `internal` with reason `not_sent`) aren't remembered, so a retry tries again.
 
 `serve` notes the newest ROWID, forwards the write to `banterd agent` over its Unix socket, and answers once it sees the matching row in chat.db, or `unconfirmed` at the deadline. The result is `{ "state": "confirmed", "message": Message }`.
 

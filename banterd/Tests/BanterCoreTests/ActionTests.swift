@@ -424,6 +424,7 @@ final class ActionTests: XCTestCase {
         XCTAssertThrowsError(try a.reply(chat, guid: "G10", part: 0, text: "x")) { e in
             XCTAssertEqual((e as? BanterError)?.message,
                            "find the menu's Reply item: Messages UI: menu item Reply not found (the bubble offers: Reply…)")
+            XCTAssertEqual((e as? BanterError)?.reason, "not_sent") // nothing typed: a retry may try again
         }
         XCTAssertFalse(ui.log.contains { $0.hasPrefix("set") || $0.hasPrefix("return") })
     }

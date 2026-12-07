@@ -503,6 +503,18 @@ extension UIRichActions {
     /// Runs one Accessibility step and names it in any internal error, so a failure says which
     /// step broke ("reply: perform Reply…: Messages UI: …") in error.message and the agent log.
     /// Never put message text in a step's name.
+    /// Failures before anything can have reached the other person (the chat didn't open, the
+    /// bubble wasn't found, the reply view never opened) say so with reason `not_sent`, so a
+    /// retry with the same client_id runs again instead of getting this failure back.
+    func beforeSending<T>(_ body: () throws -> T) throws -> T {
+        do {
+            return try body()
+        } catch var e as BanterError where e.kind == "internal" {
+            if e.reason == nil { e.reason = "not_sent" }
+            throw e
+        }
+    }
+
     func step<T>(_ what: String, _ body: () throws -> T) throws -> T {
         do {
             return try body()
@@ -544,11 +556,13 @@ extension UIRichActions {
     /// Opens the chat and returns the message's bubble, keeping the chat's draft as it was.
     func withMessage<T>(_ chat: ChatTarget, guid: String, part: Int, hint: MessageHint?, _ body: (UI.Element) throws -> T) throws -> T {
         // A New Message in place of the chat is deleted; the message link below shows the chat.
-        let shown = try step("open the chat") { try openChat(chat) }
+        let shown = try beforeSending { try step("open the chat") { try openChat(chat) } }
         let field = shown ? try? ui.bodyField(timeout: 1.5) : nil
         let draft = field.map { ui.value($0) }
-        try step("open the message link") { try ui.open(.message(guid: guid, part: part)) }
-        let cell = try step("find the selected bubble") { try linkedBubble(hint) }
+        let cell = try beforeSending {
+            try step("open the message link") { try ui.open(.message(guid: guid, part: part)) }
+            return try step("find the selected bubble") { try linkedBubble(hint) }
+        }
         let result = try body(cell)
         if let draft, let f = try? ui.bodyField(timeout: 1), ui.value(f) != draft {
             try? ui.setValue(f, draft)
@@ -660,29 +674,32 @@ extension UIRichActions {
                 // The bubble's own Reply action opened the reply view before macOS 26.7; there,
                 // performed in the background, it does nothing, and the bubble's context menu
                 // item "Reply…" opens it. Try the action, then the menu.
-                var opened = false
-                if let a = action(cell, titled: [strings.reply]) {
-                    try step("perform \(Self.title(ofAction: a))") { try ui.perform(cell, action: a) }
-                    opened = waitForReplyView(1)
-                }
-                if !opened {
-                    try step("show the bubble's menu") { try ui.showMenu(cell) }
-                    let item: UI.Element
-                    do {
-                        item = try step("find the menu's \(strings.reply) item") { try ui.menuItem(titled: [strings.reply], timeout: 1) }
-                    } catch let e as BanterError where e.kind == "internal" {
-                        var e = e
-                        e.message += " (the bubble offers: \(offered(cell)))"
-                        throw e
+                let field = try beforeSending { () -> UI.Element in
+                    var opened = false
+                    if let a = action(cell, titled: [strings.reply]) {
+                        try step("perform \(Self.title(ofAction: a))") { try ui.perform(cell, action: a) }
+                        opened = waitForReplyView(1)
                     }
-                    try step("press the menu's \(strings.reply) item") { try ui.press(item) }
-                    opened = waitForReplyView(1.5)
+                    if !opened {
+                        try step("show the bubble's menu") { try ui.showMenu(cell) }
+                        let item: UI.Element
+                        do {
+                            item = try step("find the menu's \(strings.reply) item") { try ui.menuItem(titled: [strings.reply], timeout: 1) }
+                        } catch let e as BanterError where e.kind == "internal" {
+                            var e = e
+                            e.message += " (the bubble offers: \(offered(cell)))"
+                            throw e
+                        }
+                        try step("press the menu's \(strings.reply) item") { try ui.press(item) }
+                        opened = waitForReplyView(1.5)
+                    }
+                    // Never type unless the reply view is open: the focused field would be the chat's
+                    // own composer, and the text would go out as a plain message.
+                    guard opened else { throw fail(at: "open the reply view", "neither the bubble's \(strings.reply) action nor its menu opened it") }
+                    let field = try step("find the reply field") { try ui.focusedTextField(timeout: 1.5) }
+                    guard ui.replyViewIsOpen() else { throw fail(at: "find the reply field", "the reply view closed") }
+                    return field
                 }
-                // Never type unless the reply view is open: the focused field would be the chat's
-                // own composer, and the text would go out as a plain message.
-                guard opened else { throw fail(at: "open the reply view", "neither the bubble's \(strings.reply) action nor its menu opened it") }
-                let field = try step("find the reply field") { try ui.focusedTextField(timeout: 1.5) }
-                guard ui.replyViewIsOpen() else { throw fail(at: "find the reply field", "the reply view closed") }
                 try step("set the reply text") { try ui.setValue(field, text) }
                 try step("press Return in the reply field") { try ui.pressReturn(in: field) }
                 // Close the reply view once Messages has taken the text, so the chat's draft is

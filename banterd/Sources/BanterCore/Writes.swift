@@ -45,7 +45,8 @@ public final class Writes {
                 return r
             } catch let e as BanterError {
                 // Nothing reached Messages for these: let a retry try again.
-                if ["bad_request", "not_found", "agent_down", "unavailable", "refused", "no_db_access", "cursor_expired"].contains(e.kind) {
+                if ["bad_request", "not_found", "agent_down", "unavailable", "refused", "no_db_access", "cursor_expired"].contains(e.kind)
+                    || e.reason == "not_sent" {
                     try? clientIDs.finish(key, result: nil)
                 } else {
                     try? clientIDs.finish(key, result: .object([("error", e.json)]))

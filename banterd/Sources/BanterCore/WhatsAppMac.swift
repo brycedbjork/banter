@@ -94,6 +94,20 @@ public final class AXWhatsApp: WhatsAppDriver {
         return all.filter { w in chatList(w) == nil && find(w, limit: 60, { identifier($0) == "Chat_Window" }) != nil }
     }
 
+    /// Closes a chat window banterd's link opened: its close button, pressed again if it's
+    /// still there (WhatsApp ignores it while the window is still settling).
+    func closeChatWindow(_ w: AXUIElement) {
+        for attempt in 0..<3 {
+            let button: AXUIElement? = attr(w, kAXCloseButtonAttribute)
+                ?? children(w).first { (attr($0, kAXSubroleAttribute) as String?) == (kAXCloseButtonSubrole as String) }
+            guard let button else { break }
+            if attempt > 0 { Thread.sleep(forTimeInterval: 0.5) }
+            _ = AXUIElementPerformAction(button, kAXPressAction as CFString)
+            if (try? poll(1.5, "the chat window didn't close") { chatWindows().contains(where: { CFEqual($0, w) }) ? nil : true }) != nil { return }
+        }
+        log("whatsapp: couldn't close the chat window a link opened")
+    }
+
     func chatList(_ w: AXUIElement) -> AXUIElement? {
         find(w, limit: 400) { role($0) == kAXGroupRole && label($0) == "List of chats" }
     }
@@ -277,9 +291,7 @@ public final class AXWhatsApp: WhatsAppDriver {
         defer {
             cancelOverlays()
             if let opened {
-                if let close: AXUIElement = attr(opened, kAXCloseButtonAttribute) {
-                    _ = AXUIElementPerformAction(close, kAXPressAction as CFString)
-                }
+                closeChatWindow(opened)
             } else {
                 if let win = try? window() { w = win }
                 restore(before, w, pages: pages)

@@ -319,7 +319,28 @@ final class WhatsAppTests: XCTestCase {
         XCTAssertEqual(dot["participants"]?[0]?["photo_hash"]?.string, dot["photo"]?["hash"]?.string)
         XCTAssertEqual(s.picture(jid: c.dotLID)?.0, Fixture.fakeJPEG("dot-pic"))
         XCTAssertEqual(try s.sendTarget(chat: "whatsapp:" + c.dotLID).phone, "+14155550177")
-        XCTAssertThrowsError(try s.sendTarget(chat: "whatsapp:" + c.group)) { e in
+        // A group opens by its name in WhatsApp's chat list.
+        let g = try s.sendTarget(chat: "whatsapp:" + c.group)
+        XCTAssertEqual(g.group, "Lisbon trip")
+        XCTAssertNil(g.phone)
+        XCTAssertEqual(WhatsAppTarget(json: g.json), g)
+        XCTAssertNil(WhatsAppTarget(json: .object([("self", .bool(true))])), "a target needs a phone or a group")
+    }
+
+    func testGroupTargetsMustBeFindable() throws {
+        let f = try Fixture()
+        try f.standardCast()
+        let wa = try WAFixture(f)
+        let c = try wa.cast()
+        // Another chat with the same name: the list can't tell them apart.
+        let twin = try wa.session("120363000000000002@g.us", group: true, name: "Lisbon trip")
+        try wa.message(twin, .init(text: "hello", fromJID: "120363000000000002@g.us"))
+        XCTAssertThrowsError(try wa.store(f).sendTarget(chat: "whatsapp:" + c.group)) { e in
+            XCTAssertEqual((e as? BanterError)?.reason, "ambiguous")
+        }
+        let unnamed = try wa.session("120363000000000003@g.us", group: true, name: nil)
+        try wa.message(unnamed, .init(text: "hello", fromJID: "120363000000000003@g.us"))
+        XCTAssertThrowsError(try wa.store(f).sendTarget(chat: "whatsapp:120363000000000003@g.us")) { e in
             XCTAssertEqual((e as? BanterError)?.reason, "not_built")
         }
     }
@@ -356,12 +377,15 @@ final class WhatsAppTests: XCTestCase {
 final class FakeWhatsApp: WhatsAppDriver {
     let wa: WAFixture
     let session: Int64
+    var groupSession: Int64?
     var sent: [(String, Bool, String)] = []
-    init(_ wa: WAFixture, session: Int64) { self.wa = wa; self.session = session }
+    var dryRuns: [WhatsAppTarget] = []
+    init(_ wa: WAFixture, session: Int64, groupSession: Int64? = nil) { self.wa = wa; self.session = session; self.groupSession = groupSession }
     var isBuilt: Bool { true }
-    func sendText(phone: String, isSelf: Bool, names: [String], text: String) throws {
-        sent.append((phone, isSelf, text))
-        try wa.message(session, .init(text: text, fromMe: true, status: 1))
+    func sendText(_ t: WhatsAppTarget, text: String, dryRun: Bool) throws {
+        if dryRun { dryRuns.append(t); return }
+        sent.append((t.phone ?? t.group ?? "", t.isSelf, text))
+        try wa.message(t.group != nil ? (groupSession ?? session) : session, .init(text: text, fromMe: true, status: 1))
     }
 }
 
@@ -466,7 +490,7 @@ final class WhatsAppServeTests: XCTestCase {
         let wa = try WAFixture(f)
         let w = try wa.cast()
         try wa.message(w.selfSession, .init(text: "earlier note", fromMe: true, status: 8))
-        let driver = FakeWhatsApp(wa, session: w.selfSession)
+        let driver = FakeWhatsApp(wa, session: w.selfSession, groupSession: w.groupSession)
         var session = WriteTests.unlocked
         session.whatsAppRunning = true
         let sess = session
@@ -491,10 +515,17 @@ final class WhatsAppServeTests: XCTestCase {
         // A retry with the same client_id sends nothing.
         _ = try writes.sendWhatsAppText(chat: me, text: "banter test note", clientID: "wa-1")
         XCTAssertEqual(driver.sent.count, 1)
-        // Groups aren't reachable yet: refused before anything reaches WhatsApp.
-        XCTAssertThrowsError(try writes.sendWhatsAppText(chat: "whatsapp:" + w.group, text: "x", clientID: "wa-2")) { e in
-            XCTAssertEqual((e as? BanterError)?.reason, "not_built")
-        }
+        // A group: by its name; a dry run reaches WhatsApp but sends nothing.
+        let group = "whatsapp:" + w.group
+        let dry = try writes.sendWhatsAppText(chat: group, text: "x", clientID: "wa-2", dryRun: true)
+        XCTAssertEqual(dry["state"]?.string, "dry_run")
+        XCTAssertEqual(dry["chat"]?["chat"]?.string, group)
+        XCTAssertEqual(driver.dryRuns, [WhatsAppTarget(group: "Lisbon trip")])
         XCTAssertEqual(driver.sent.count, 1)
+        let g = try writes.sendWhatsAppText(chat: group, text: "banter group note", clientID: "wa-2")
+        XCTAssertEqual(g["state"]?.string, "confirmed", "the same client_id sends for real: a dry run is remembered apart")
+        XCTAssertEqual(g["message"]?["chat"]?.string, group)
+        XCTAssertEqual(driver.sent.last?.0, "Lisbon trip")
+        XCTAssertEqual(driver.sent.count, 2)
     }
 }

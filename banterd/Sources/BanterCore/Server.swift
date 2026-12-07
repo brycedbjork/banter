@@ -206,7 +206,8 @@ public final class Server {
                             ("offset", .int(offset)), ("data", .string(data.base64EncodedString())), ("done", .bool(done))])
         case "contact.photo": return try contactPhoto(p)
         case "send.text" where WhatsAppID.isWhatsApp(p["chat"]?.string ?? ""):
-            return try writes.sendWhatsAppText(chat: try str(p, "chat"), text: try str(p, "text"), clientID: try clientID(p))
+            return try writes.sendWhatsAppText(chat: try str(p, "chat"), text: try str(p, "text"), clientID: try clientID(p),
+                                               dryRun: p["dry_run"]?.bool ?? false)
         case "send.text":
             return try writes.sendText(chat: try str(p, "chat"), text: try str(p, "text"), clientID: try clientID(p))
         case "chat.create":

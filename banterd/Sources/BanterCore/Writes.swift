@@ -128,15 +128,19 @@ public final class Writes {
 
     /// Sends text to a WhatsApp chat through WhatsApp's window, and answers once the row is in
     /// WhatsApp's store.
-    public func sendWhatsAppText(chat: String, text: String, clientID: String) throws -> JSON {
+    /// With dryRun, agent opens the chat and checks it, then stops before typing: nothing is sent,
+    /// and the answer is `{ "state": "dry_run" }`.
+    public func sendWhatsAppText(chat: String, text: String, clientID: String, dryRun: Bool = false) throws -> JSON {
         guard !text.isEmpty else { throw BanterError.bad("text is empty") }
-        return try once(clientID, method: "send.text") {
+        return try once(clientID, method: dryRun ? "send.text.dry_run" : "send.text") {
             guard let wa = try openWhatsApp() else { throw BanterError.notFound("this Mac has no WhatsApp store") }
             let target = try wa.sendTarget(chat: chat)
             let since = try wa.maxPK()
             var params = target.json.object ?? []
             params.append(("text", .string(text)))
-            _ = try agent.call("whatsapp.send.text", .object(params), timeout: 40)
+            params.append(("dry_run", .bool(dryRun)))
+            _ = try agent.call("whatsapp.send.text", .object(params), timeout: 45)
+            if dryRun { return .object([("state", .string("dry_run")), ("chat", try wa.chat(id: chat) ?? .null)]) }
             let deadline = now().addingTimeInterval((Self.deadlines["send.text"] ?? 15) * deadlineScale)
             repeat {
                 if let m = try wa.sentRow(chat: chat, text: text, since: since) { return confirmed(m) }

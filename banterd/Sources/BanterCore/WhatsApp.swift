@@ -746,30 +746,33 @@ public final class WhatsAppStore {
 
     // MARK: sending
 
-    /// What agent needs to open a chat in WhatsApp and check it opened the right one.
-    public struct SendTarget {
-        public var phone: String
-        public var isSelf: Bool
-        public var names: [String]
-        public var json: JSON {
-            .object([("phone", .string(phone)), ("self", .bool(isSelf)), ("names", .array(names.map(JSON.string)))])
-        }
-    }
-
-    /// WhatsApp opens a chat by phone number (its own send link), so banterd sends to one-to-one
-    /// chats whose number it knows, and to your own "Message yourself" chat. Groups aren't
-    /// reachable that way yet.
-    public func sendTarget(chat id: String) throws -> SendTarget {
+    /// What agent needs to open a chat in WhatsApp and check it opened the right one. WhatsApp
+    /// opens a one-to-one chat by phone number (its own send link), so banterd sends to those
+    /// whose number it knows, and to your own "Message yourself" chat. A group has no link: agent
+    /// finds it by name in WhatsApp's chat list, so its name must be its own (no other chat has
+    /// it) and the group must be in the list (not archived).
+    public func sendTarget(chat id: String) throws -> WhatsAppTarget {
         guard let j = WhatsAppID.jid(chat: id), let s = try session(jid: j) else { throw BanterError.notFound("no chat \(id)") }
         if s.isGroup {
-            throw BanterError("unavailable", "banterd can't open WhatsApp groups yet", reason: "not_built")
+            guard let name = s.name.map({ AXName.clean($0) }), !name.isEmpty else {
+                throw BanterError("unavailable", "this WhatsApp group has no name, so banterd can't find it in WhatsApp's chat list", reason: "not_built")
+            }
+            let same = try db.query("SELECT ZPARTNERNAME AS n FROM ZWACHATSESSION s WHERE s.Z_PK != ? AND \(sessionFilter)", [.int(s.pk)])
+                .filter { AXName.clean($0.string("n")) == name }.count
+            guard same == 0 else {
+                throw BanterError("unavailable", "another WhatsApp chat has this group's name, so banterd can't tell them apart in WhatsApp's chat list", reason: "ambiguous")
+            }
+            guard !s.archived else {
+                throw BanterError("unavailable", "this WhatsApp group is archived; banterd opens only chats in WhatsApp's main list", reason: "archived")
+            }
+            return WhatsAppTarget(group: name)
         }
         guard let phone = phone(of: j) else {
             throw BanterError("unavailable", "WhatsApp doesn't say this chat's phone number, so banterd can't open it", reason: "not_built")
         }
         var names = [s.name, people[j]?.name].compactMap { $0 }
         if let card = contacts.contact(forHandle: phone), !card.name.isEmpty { names.append(card.name) }
-        return SendTarget(phone: phone, isSelf: ownJIDs.contains(j), names: Array(Set(names)).sorted())
+        return WhatsAppTarget(phone: phone, isSelf: ownJIDs.contains(j), names: Array(Set(names)).sorted())
     }
 
     /// A from-me row in that chat with that text, newer than `since`.
@@ -904,5 +907,13 @@ public final class WhatsAppFeed {
         var seen = Set<String>()
         for c in chats where seen.insert(c).inserted { events.append(.chatChanged(chat: c)) }
         return events
+    }
+}
+
+/// Names as WhatsApp's window shows them: without the direction marks it puts around them.
+public enum AXName {
+    public static func clean(_ s: String?) -> String {
+        (s ?? "").replacingOccurrences(of: "\u{200E}", with: "").replacingOccurrences(of: "\u{200F}", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }

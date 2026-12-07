@@ -939,6 +939,84 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(mac.serverMessagesWithText("ferry at 9"), 1, 10000);
     }
 
+    void retriesAFailedMarkReadQuietly() {
+        // Messages couldn't mark it read: banter tries again while the chat is
+        // open, never as a "Not sent" or a notice, and the badge clears once
+        // it works.
+        FakeMac mac;
+        Backend backend(mac.config({"--fail-writes", R"({"chat.markRead":2})"}));
+        backend.notifier()->setEnabled(false);
+        backend.start();
+        QVERIFY(waitLive(backend));
+        backend.setWindowActive(true);
+        QTRY_VERIFY(backend.chatModel()->get(backend.chatModel()->indexOf(Tahoe)).value("unread").toInt() > 0);
+        backend.openChat(Tahoe);
+        QTRY_COMPARE_WITH_TIMEOUT(mac.requests("chat.markRead").size(), 1, 10000);
+        QTRY_COMPARE(backend.store()->outbox().size(), 0);
+        QCOMPARE(backend.queuedCount(), 0);
+        QVERIFY(backend.notice().isEmpty());
+        for (const QVariantMap &row : backend.threadModel()->rows())
+            QVERIFY(row.value("type").toString() != "pending");
+        QTRY_COMPARE_WITH_TIMEOUT(backend.chatModel()->get(backend.chatModel()->indexOf(Tahoe)).value("unread").toInt(), 0, 15000);
+        QCOMPARE(mac.requests("chat.markRead").size(), 3);
+        QVERIFY(backend.notice().isEmpty());
+        QCOMPARE(backend.store()->outbox().size(), 0);
+    }
+
+    void givesUpOnMarkReadUntilTheChatIsOpenedAgain() {
+        FakeMac mac;
+        const Config config = mac.config({"--fail-writes", R"({"chat.markRead":99})"});
+        {
+            // A failed one an earlier banter kept is dropped at start.
+            Backend old(config);
+            OutboxItem stale;
+            stale.clientId = "stale-mark-read";
+            stale.chat = Tahoe;
+            stale.method = "chat.markRead";
+            stale.params = {{"chat", Tahoe}, {"client_id", stale.clientId}};
+            stale.state = "failed";
+            stale.error = "find Mark as Read: Messages UI: the conversation offers no Mark as Read action (it offers: none)";
+            stale.created = QDateTime::currentDateTimeUtc();
+            old.store()->addOutbox(stale);
+            QCOMPARE(old.store()->outbox().size(), 1);
+        }
+        Backend backend(config);
+        QCOMPARE(backend.store()->outbox().size(), 0);
+        backend.notifier()->setEnabled(false);
+        backend.start();
+        QVERIFY(waitLive(backend));
+        backend.setWindowActive(true);
+        backend.openChat(Tahoe);
+        QTRY_COMPARE_WITH_TIMEOUT(mac.requests("chat.markRead").size(), 4, 20000);
+        QTest::qWait(5000);
+        QCOMPARE(mac.requests("chat.markRead").size(), 4); // bounded
+        QVERIFY(backend.notice().isEmpty());
+        QCOMPARE(backend.store()->outbox().size(), 0);
+        backend.openChat(Maya);
+        backend.openChat(Tahoe);
+        QTRY_COMPARE_WITH_TIMEOUT(mac.requests("chat.markRead").size(), 5, 10000);
+    }
+
+    void showsAFailedReplyOnceUnderItsBubble() {
+        FakeMac mac;
+        Backend backend(mac.config({"--fail-writes", R"({"reply":1,"react":1})"}));
+        backend.notifier()->setEnabled(false);
+        backend.start();
+        QVERIFY(waitLive(backend));
+        backend.openChat(Maya);
+        QTRY_VERIFY(backend.store()->messageCount(Maya) > 0);
+        const QString guid = backend.store()->messages(Maya, 1).first().value("guid").toString();
+        QCOMPARE(backend.sendReply(guid, 0, "sure"), QString());
+        QTRY_COMPARE_WITH_TIMEOUT(backend.store()->outbox().value(0).state, QString("failed"), 10000);
+        QTRY_COMPARE(lastRow(backend.threadModel()).value("sendState").toString(), QString("failed"));
+        QVERIFY(!lastRow(backend.threadModel()).value("error").toString().isEmpty());
+        QVERIFY(backend.notice().isEmpty());
+        // A tapback has no row of its own: its failure is a notice.
+        backend.cancelOutbox(backend.store()->outbox().value(0).clientId);
+        QCOMPARE(backend.react(guid, 0, "like"), QString());
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.notice().isEmpty(), 10000);
+    }
+
     void explainsWhatIsntBuilt() {
         FakeMac mac;
         Backend backend(mac.config({"--caps", R"({"react":"not_built","edit":"not_built","unsend":"not_built","reply":"not_built","chat.markRead":"not_built"})"}));

@@ -224,6 +224,7 @@ private:
     void rebuildChats();
     void rebuildThread();
     void autoDownload();
+    void retryMarkRead(const QString &chat);
     void rebuildCurrentInfo();
     void scheduleRebuild();
     void setCurrentChat(const QString &guid);
@@ -300,6 +301,9 @@ private:
     // attachment guid -> "downloading", or why Messages on the Mac couldn't.
     QHash<QString, QString> m_macDownloads;
     QHash<QString, int> m_autoDownloaded; // per chat, since it was last opened
+    QHash<QString, int> m_markReadFailures; // per chat, in a row, since it was last opened
+    static constexpr int MarkReadTries = 4;
+    static constexpr int MarkReadRetryMs = 4000;
     static constexpr int AutoDownloadPerChat = 12;
 
     QTimer m_rebuild;

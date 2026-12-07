@@ -212,6 +212,7 @@ public final class AgentService {
             return c
         }
         let part = Int(p["part"]?.int ?? 0)
+        let hint = MessageHint(json: p["hint"])
         switch op {
         case "ping":
             return .object([("pong", .bool(true)), ("pid", .int(Int64(getpid())))])
@@ -233,23 +234,23 @@ public final class AgentService {
             return ok()
         case "react":
             try require("react")
-            try rich.react(try chat(), guid: try str("guid"), part: part, kind: try str("kind"), emoji: p["emoji"]?.string, remove: p["remove"]?.bool ?? false)
+            try rich.react(try chat(), guid: try str("guid"), part: part, kind: try str("kind"), emoji: p["emoji"]?.string, remove: p["remove"]?.bool ?? false, hint: hint)
             return ok()
         case "reply":
             try require("reply")
-            try rich.reply(try chat(), guid: try str("guid"), part: part, text: try str("text"))
+            try rich.reply(try chat(), guid: try str("guid"), part: part, text: try str("text"), hint: hint)
             return ok()
         case "edit":
             try require("edit")
-            try rich.edit(try chat(), guid: try str("guid"), part: part, text: try str("text"))
+            try rich.edit(try chat(), guid: try str("guid"), part: part, text: try str("text"), hint: hint)
             return ok()
         case "unsend":
             try require("unsend")
-            try rich.unsend(try chat(), guid: try str("guid"), part: part)
+            try rich.unsend(try chat(), guid: try str("guid"), part: part, hint: hint)
             return ok()
         case "chat.markRead":
             try require("chat.markRead")
-            try rich.markRead(try chat())
+            try rich.markRead(try chat(), latest: p["latest"]?.string)
             return ok()
         case "typing.set":
             try require("typing.set")
@@ -263,7 +264,7 @@ public final class AgentService {
             return ok(outcome.json.object ?? [])
         case "attachment.download":
             try require("attachment.download")
-            try rich.download(try chat(), guid: try str("guid"), part: part, name: p["name"]?.string)
+            try rich.download(try chat(), guid: try str("guid"), part: part, name: p["name"]?.string, hint: hint)
             return ok()
         case "whatsapp.send.text":
             try require("whatsapp.send.text")

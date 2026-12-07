@@ -45,6 +45,13 @@ public enum JSON: Equatable {
     public var bool: Bool? { if case .bool(let b) = self { return b }; return nil }
     public var array: [JSON]? { if case .array(let a) = self { return a }; return nil }
     public var object: [(String, JSON)]? { if case .object(let o) = self { return o }; return nil }
+    public var double: Double? {
+        switch self {
+        case .double(let d): return d
+        case .int(let i): return Double(i)
+        default: return nil
+        }
+    }
     public var isNull: Bool { if case .null = self { return true }; return false }
     public var int: Int64? {
         switch self {

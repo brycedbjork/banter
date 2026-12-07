@@ -384,6 +384,9 @@ public struct MessagesStrings {
     public var attachmentLabels = ["Includes picture", "Includes video", "Image", "Video", "Photo", "Live Photo", "Audio message", "Sticker"]
     /// "%@ attached", after the %@.
     public var attachedSuffix = " attached"
+    /// The small copy of the original Messages shows above each reply: "Maya, Reply Preview,
+    /// Includes picture, 4:51 PM". Never the message itself.
+    public var replyPreview = "Reply Preview"
     public var to = "To:"
     /// The composer's placeholder names the service a New Message would go out on.
     public var servicePlaceholders: [String: String] = [
@@ -545,7 +548,9 @@ extension UIRichActions {
     /// Whether a bubble's label agrees with what serve knows: the time it shows, and for an
     /// attachment that it shows one.
     func fits(_ label: String, _ hint: MessageHint) -> Bool {
-        if let date = hint.date, !Self.pieces(label).contains(Self.normalized(timeLabel(date))) { return false }
+        let pieces = Self.pieces(label)
+        if pieces.contains(Self.normalized(strings.replyPreview)) { return false }
+        if let date = hint.date, !pieces.contains(Self.normalized(timeLabel(date))) { return false }
         return !hint.attachment || isAttachment(label, name: hint.name)
     }
 

@@ -595,6 +595,7 @@ public enum MacStrings {
                      "live.photo", "audio.message.label", "sticker.unknown"].compactMap { ax($0) }
         if !marks.isEmpty { s.attachmentLabels = Array(Set(marks + s.attachmentLabels)) }
         if let v = ax("attachment.with.type"), let r = v.range(of: "%@") { s.attachedSuffix = String(v[r.upperBound...]) }
+        if let v = ax("balloon.message.reply.preview") { s.replyPreview = v }
         for (key, service) in [("MADRID", "iMessage"), ("MESSAGE_SERVICE_TYPE_IMESSAGE", "iMessage"), ("TEXT_MESSAGE_SMS", "SMS"),
                                ("TEXT_MESSAGE", "SMS"), ("TEXT_MESSAGE_RCS", "RCS"), ("5G_MESSAGING", "RCS")] {
             if let v = chat(key) { s.servicePlaceholders[v] = service }

@@ -199,7 +199,9 @@ final class ActionTests: XCTestCase {
         let els = inView(ui, [("text before", "Someone, see you at six, 4:50 PM", -300, false),
                               ("photo", "Someone, Includes picture, 4:51 PM", 12, false),
                               ("caption", "Someone, look at this, 4:51 PM", 110, false),
-                              ("mine", "Bryce, Includes picture, 4:51 PM", 220, true)])
+                              ("mine", "Bryce, Includes picture, 4:51 PM", 220, true),
+                              // The copy of the photo Messages shows above a reply to it.
+                              ("preview", "Someone, Reply Preview, Includes picture, 4:51 PM", 330, false)])
         _ = els
         let a = actions(ui)
         let hint = MessageHint(date: Self.at("16:51"), fromMe: false, attachment: true, name: "IMG_0001.PNG", ordinal: 0, count: 1)

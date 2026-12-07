@@ -86,6 +86,14 @@ public final class AXWhatsApp: WhatsAppDriver {
         return nil
     }
 
+    /// Windows holding one chat of their own (WhatsApp names their content Chat_Window). While
+    /// its main window shows no chat, WhatsApp sometimes opens a send link in one of these.
+    func chatWindows() -> [AXUIElement] {
+        guard let pid else { return [] }
+        let all: [AXUIElement] = attr(AXUIElementCreateApplication(pid), kAXWindowsAttribute) ?? []
+        return all.filter { w in chatList(w) == nil && find(w, limit: 60, { identifier($0) == "Chat_Window" }) != nil }
+    }
+
     func chatList(_ w: AXUIElement) -> AXUIElement? {
         find(w, limit: 400) { role($0) == kAXGroupRole && label($0) == "List of chats" }
     }
@@ -256,6 +264,8 @@ public final class AXWhatsApp: WhatsAppDriver {
     func withChat<T>(_ target: WhatsAppTarget, _ body: (AXUIElement) throws -> T) throws -> T {
         var w = try beforeSending { try window() }
         let before = header(w)
+        let windowsBefore = chatWindows()
+        var opened: AXUIElement? // a chat window the link opened, closed afterwards
         var pages = 0
         if let group = target.group {
             if !isTarget(before, target) { pages = try beforeSending { try openGroup(group, w) } }
@@ -266,15 +276,32 @@ public final class AXWhatsApp: WhatsAppDriver {
         }
         defer {
             cancelOverlays()
-            if let win = try? window() { w = win }
-            restore(before, w, pages: pages)
+            if let opened {
+                if let close: AXUIElement = attr(opened, kAXCloseButtonAttribute) {
+                    _ = AXUIElementPerformAction(close, kAXPressAction as CFString)
+                }
+            } else {
+                if let win = try? window() { w = win }
+                restore(before, w, pages: pages)
+            }
         }
         _ = try beforeSending {
             try poll(6, "the chat didn't open") { () -> String? in
-                guard let win = try? window() else { return nil }
-                w = win
-                let h = header(win)
-                return isTarget(h, target) ? h : nil
+                if let win = try? window() {
+                    w = win
+                    let h = header(win)
+                    if isTarget(h, target) { return h }
+                }
+                // A one-to-one chat the link opened in a window of its own.
+                guard target.group == nil else { return nil }
+                for cw in chatWindows() {
+                    let h = header(cw)
+                    guard isTarget(h, target) else { continue }
+                    w = cw
+                    if !windowsBefore.contains(where: { CFEqual($0, cw) }) { opened = cw }
+                    return h
+                }
+                return nil
             }
         }
         return try body(w)

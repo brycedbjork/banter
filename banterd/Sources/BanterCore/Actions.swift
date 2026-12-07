@@ -132,18 +132,46 @@ extension Capability {
     }
 }
 
-/// WhatsApp for Mac, through its window: open a chat by its send link, type, Return.
+/// Which WhatsApp chat to open, and how to tell it opened: a one-to-one chat by its phone number
+/// (WhatsApp's own send link), a group by its name in WhatsApp's chat list.
+public struct WhatsAppTarget: Equatable {
+    public var phone: String?
+    /// The group's name, as WhatsApp's chat list and chat header show it.
+    public var group: String?
+    /// Your own "Message yourself" chat: its header ends in "(You)".
+    public var isSelf: Bool
+    /// Names the chat's header may show (one-to-one chats).
+    public var names: [String]
+
+    public init(phone: String? = nil, group: String? = nil, isSelf: Bool = false, names: [String] = []) {
+        self.phone = phone; self.group = group; self.isSelf = isSelf; self.names = names
+    }
+
+    public var json: JSON {
+        .object([("phone", .str(phone)), ("group", .str(group)), ("self", .bool(isSelf)), ("names", .array(names.map(JSON.string)))])
+    }
+
+    public init?(json p: JSON) {
+        phone = p["phone"]?.string.flatMap { $0.isEmpty ? nil : $0 }
+        group = p["group"]?.string.flatMap { $0.isEmpty ? nil : $0 }
+        guard phone != nil || group != nil else { return nil }
+        isSelf = p["self"]?.bool ?? false
+        names = p["names"]?.array?.compactMap { $0.string } ?? []
+    }
+}
+
+/// WhatsApp for Mac, through its window: open a chat, type, Return.
 public protocol WhatsAppDriver: AnyObject {
     var isBuilt: Bool { get }
-    /// Sends text to the chat WhatsApp opens for this phone number. `isSelf`: it must be your
-    /// own "Message yourself" chat; otherwise its header must show one of `names`.
-    func sendText(phone: String, isSelf: Bool, names: [String], text: String) throws
+    /// Sends text to the target's chat. With dryRun it opens the chat and checks it and its
+    /// empty composer, then stops before typing anything.
+    func sendText(_ target: WhatsAppTarget, text: String, dryRun: Bool) throws
 }
 
 public final class NotBuiltWhatsApp: WhatsAppDriver {
     public init() {}
     public var isBuilt: Bool { false }
-    public func sendText(phone: String, isSelf: Bool, names: [String], text: String) throws {
+    public func sendText(_ target: WhatsAppTarget, text: String, dryRun: Bool) throws {
         throw BanterError("unavailable", "WhatsApp isn't built into this banterd", reason: "not_built")
     }
 }

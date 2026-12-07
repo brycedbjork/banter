@@ -268,10 +268,10 @@ public final class AgentService {
             return ok()
         case "whatsapp.send.text":
             try require("whatsapp.send.text")
-            let phone = try str("phone"), t = try str("text")
-            let names = p["names"]?.array?.compactMap { $0.string } ?? []
-            try sendQueue.sync { try whatsApp.sendText(phone: phone, isSelf: p["self"]?.bool ?? false, names: names, text: t) }
-            return ok()
+            guard let target = WhatsAppTarget(json: p) else { throw BanterError.bad("missing phone or group") }
+            let t = try str("text"), dry = p["dry_run"]?.bool ?? false
+            try sendQueue.sync { try whatsApp.sendText(target, text: t, dryRun: dry) }
+            return ok(dry ? [("dry_run", .bool(true))] : [])
         case "typing.status":
             guard capabilities()["typing.set"] == "ok", let s = rich.typingStatus() else {
                 return .object([("known", .bool(false))])

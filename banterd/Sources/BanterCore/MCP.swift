@@ -75,7 +75,7 @@ public final class MCPServer {
                  ("annotations", .object([("readOnlyHint", .bool(true))])),
                  ("inputSchema", schema([]))]),
         .object([("name", .string("send_message")),
-                 ("description", .string("Send a text, or a file by its path on the Mac, through Messages: to an existing conversation, or to one person or several, starting the conversation (a group for several) when there isn't one. Several people who already have a group with exactly them get that group. A WhatsApp chat id (whatsapp:…) sends text through WhatsApp for Mac instead (one-to-one chats only, no files). Waits until the message appears in the app's database.")),
+                 ("description", .string("Send a text, or a file by its path on the Mac, through Messages: to an existing conversation, or to one person or several, starting the conversation (a group for several) when there isn't one. Several people who already have a group with exactly them get that group. A WhatsApp chat id (whatsapp:…) sends text through WhatsApp for Mac instead (one-to-one chats and groups, no files). Waits until the message appears in the app's database.")),
                  ("annotations", .object([("readOnlyHint", .bool(false)), ("destructiveHint", .bool(false))])),
                  ("inputSchema", schema([("to", prop("string", "Chat id (Messages or whatsapp:…); or a phone number, email or contact name; several people separated by commas for a group")),
                                          ("text", prop("string", "Text to send")),

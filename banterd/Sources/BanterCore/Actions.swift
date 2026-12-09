@@ -427,6 +427,8 @@ public protocol MessagesUI: AnyObject {
     func cancelOverlays()
     func transcriptShowsTyping() -> Bool?
     func selectedChatTitle() -> String?
+    /// Whether Messages is the app in front on the Mac: someone is using it there.
+    func isFrontmost() -> Bool
     func sleep(_ seconds: TimeInterval)
     /// Whether the conversation list has a New Message (a compose that isn't a chat yet).
     func newMessageIsOpen() -> Bool
@@ -837,9 +839,12 @@ extension UIRichActions {
     }
 
     /// Typing goes through the composer: a single space starts the indicator, clearing it stops.
-    /// A draft already in the field is never touched.
+    /// A draft already in the field is never touched. While Messages is in front on the Mac
+    /// (someone is using it there), typing starts only in the chat it already shows: opening
+    /// another would switch the conversation under them.
     public func setTyping(_ chat: ChatTarget, on: Bool) throws {
         try serialized {
+            if on, ui.isFrontmost(), !(lastOpened?.guid == chat.guid && ui.selectedChatTitle() == lastOpened?.title) { return }
             guard try step("open the chat", { try openChat(chat) }) else {
                 throw fail(at: "open the chat", "Messages opened a New Message instead of the conversation")
             }

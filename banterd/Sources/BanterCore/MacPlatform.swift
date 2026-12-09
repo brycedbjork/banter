@@ -474,6 +474,10 @@ public final class AXMessagesUI: MessagesUI {
         return attr(w, kAXTitleAttribute)
     }
 
+    public func isFrontmost() -> Bool {
+        NSWorkspace.shared.frontmostApplication?.bundleIdentifier == messagesBundleID
+    }
+
     public func sleep(_ seconds: TimeInterval) { Thread.sleep(forTimeInterval: seconds) }
 
     static func bidiStripped(_ s: String) -> String {
@@ -610,8 +614,11 @@ public enum MacStrings {
                       "emphasize": "acknowledgment.type.exclamation", "question": "acknowledgment.type.question.mark"]
         for (k, key) in direct { if let v = ax(key) { s.directTapback[k] = v } }
         var raw: [String: String] = [:]
-        for key in ["contact.typing.message", "contact.typing.message.with.name", "group.reply.collection"] {
+        for key in ["contact.typing.message", "contact.typing.message.with.name", "group.reply.collection", "typing.message.bubble.text.unknown.sender"] {
             if let v = ax(key) { raw[key] = v }
+        }
+        for key in ["ACCESSIBILITY_GROUP_TYPING_LIST_SINGULAR", "ACCESSIBILITY_GROUP_TYPING_LIST_PLURAL"] {
+            if let v = chat(key) { raw[key] = v }
         }
         return (s, raw)
     }

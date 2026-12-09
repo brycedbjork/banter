@@ -37,7 +37,12 @@ public final class Server {
     var whatsAppRunning: Bool?
     var subscribed = false
     var lastCaps: [String: String] = [:]
-    var lastTyping: (String?, Bool)?
+    /// Chats shown typing: who (or ""), and when banter was last told, so a long spell of typing is
+    /// told again before banter's 60 s expiry.
+    var typingActive: [String: (who: String, told: Date)] = [:]
+    /// Each app's row-to-chat candidates, kept a minute.
+    var typingCandidates: [String: (at: Date, list: [ChatListTyping.Candidate])] = [:]
+    var typingUnmatched = 0
     var contactSnapshot: [String: String] = [:]
     var openError: BanterError?
     public var pollInterval: TimeInterval = 0.25
@@ -435,7 +440,8 @@ public final class Server {
             }
             if ticks % 20 == 0 { checkContacts() }
             if ticks % 40 == 0 { checkCapabilities(); checkWhatsApp() }
-            if ticks % 8 == 0, lastCaps["typing.set"] == "ok" { checkTyping() }
+            // Every 2 s, while the Mac is unlocked and agent can read Messages or WhatsApp.
+            if ticks % 8 == 0, lastCaps["typing.set"] == "ok" || lastCaps["whatsapp.send.text"] == "ok" { checkTyping() }
         }
         timer.resume()
         watchTimer = timer
@@ -484,14 +490,63 @@ public final class Server {
         notify("whatsapp.changed", .object([("whatsapp", s)]))
     }
 
-    func checkTyping() {
-        guard let r = try? agent.call("typing.status", timeout: 2), r["known"]?.bool == true else { return }
-        let now: (String?, Bool) = (r["chat"]?.string, r["active"]?.bool ?? false)
-        if let last = lastTyping, last.0 == now.0, last.1 == now.1 { return }
-        if let last = lastTyping, let lc = last.0, last.1, lc != now.0 {
-            notify("typing", .object([("chat", .string(lc)), ("active", .bool(false))]))
+    func candidates(_ app: String) -> [ChatListTyping.Candidate] {
+        if let c = typingCandidates[app], Date().timeIntervalSince(c.at) < 60 { return c.list }
+        let list = readQueue.sync { () -> [ChatListTyping.Candidate] in
+            (try? (app == "whatsapp" ? whatsApp?.typingCandidates() : reads?.typingCandidates())) ?? []
         }
-        lastTyping = now
-        if let c = now.0 { notify("typing", .object([("chat", .string(c)), ("active", .bool(now.1))])) }
+        typingCandidates[app] = (Date(), list)
+        return list
+    }
+
+    /// `typing` notifications from what agent sees: the transcript of the chat Messages has open,
+    /// and the chat-list rows on screen in Messages and WhatsApp that show someone typing. A row
+    /// is matched to a chat by name; one no chat or two chats could be is skipped. Typing stops
+    /// when the chat's row (or transcript) is read again without it.
+    func checkTyping() {
+        guard let r = try? agent.call("typing.status", timeout: 2) else { return }
+        let rows = (r["rows"]?.array ?? []).compactMap(TypingRow.init(json:))
+        let lists = Set((r["lists"]?.array ?? []).compactMap { $0.string })
+        let open = r["known"]?.bool == true ? r["chat"]?.string : nil
+        let now = Self.typingNow(open: open, openActive: r["active"]?.bool == true, rows: rows) { [self] app in candidates(app) }
+        // A row that just started typing may belong to a chat newer than the cached names.
+        var state = now
+        if state.unmatched > 0, rows.contains(where: { r in typingCandidates[r.app].map { Date().timeIntervalSince($0.at) > 5 } ?? false }) {
+            typingCandidates = [:]
+            state = Self.typingNow(open: open, openActive: r["active"]?.bool == true, rows: rows) { [self] app in candidates(app) }
+        }
+        if state.unmatched != typingUnmatched {
+            if state.unmatched > 0 { log("typing: \(state.unmatched) typing row(s) matched no single chat") }
+            typingUnmatched = state.unmatched
+        }
+        let date = Date()
+        for (chat, _) in typingActive where state.active[chat] == nil {
+            let app = WhatsAppID.isWhatsApp(chat) ? "whatsapp" : "messages"
+            // Unread lists say nothing; banter lets it expire.
+            guard lists.contains(app) || chat == open else { continue }
+            typingActive[chat] = nil
+            notify("typing", .object([("chat", .string(chat)), ("active", .bool(false))]))
+        }
+        for (chat, who) in state.active {
+            if let a = typingActive[chat], a.who == who, date.timeIntervalSince(a.told) < 30 { continue }
+            typingActive[chat] = (who, date)
+            var p: [(String, JSON)] = [("chat", .string(chat)), ("active", .bool(true))]
+            if !who.isEmpty { p.append(("who", .string(who))) }
+            notify("typing", .object(p))
+        }
+    }
+
+    /// The chats typing now, with who ("" when unnamed), and how many typing rows matched no
+    /// single chat.
+    static func typingNow(open: String?, openActive: Bool, rows: [TypingRow],
+                          candidates: (String) -> [ChatListTyping.Candidate]) -> (active: [String: String], unmatched: Int) {
+        var active: [String: String] = [:]
+        var unmatched = 0
+        if let open, openActive { active[open] = "" }
+        for row in rows {
+            guard let chat = ChatListTyping.chat(forRow: row.label, candidates: candidates(row.app)) else { unmatched += 1; continue }
+            if active[chat]?.isEmpty ?? true { active[chat] = row.who }
+        }
+        return (active, unmatched)
     }
 }

@@ -16,7 +16,7 @@ has answered) lives in STATE.json so a reconnect sees the same Mac. With
 in DIR/inject/ are applied live:
     {"cmd": "incoming", "chat": "...", "text": "...", "sender": "jonah"}
     {"cmd": "capabilities", "capabilities": {...}}
-    {"cmd": "typing", "chat": "...", "active": true}
+    {"cmd": "typing", "chat": "...", "active": true, "who": "..."}
     {"cmd": "exit"}
 """
 
@@ -518,7 +518,10 @@ class Fake:
             self.save()
             self.notify("capabilities.changed", {"capabilities": self.s["caps"]})
         elif kind == "typing":
-            self.notify("typing", {"chat": cmd["chat"], "active": cmd.get("active", True)})
+            p = {"chat": cmd["chat"], "active": cmd.get("active", True)}
+            if cmd.get("who"):
+                p["who"] = cmd["who"]
+            self.notify("typing", p)
         elif kind == "exit":
             sys.stdout.flush()
             os._exit(0)

@@ -673,6 +673,32 @@ public final class WhatsAppStore {
             .compactMap { $0.string("ZMEMBERJID") }.filter { !ownJIDs.contains($0) }
     }
 
+    /// The newest chats with the names WhatsApp's chat list may show for them: WhatsApp's own
+    /// (its partner name) and banter's (a Contacts card's, or members' first names).
+    public func typingCandidates(limit: Int = 120) throws -> [ChatListTyping.Candidate] {
+        let rows = try db.query(sessionSelect + " WHERE \(sessionFilter) AND s.ZLASTMESSAGEDATE IS NOT NULL ORDER BY s.ZLASTMESSAGEDATE DESC LIMIT ?", [.int(Int64(limit))])
+        var out: [ChatListTyping.Candidate] = []
+        for r in rows {
+            let s = sessionRow(r)
+            let chat = WhatsAppID.chat(s.jid)
+            var names: [String] = []
+            if let n = s.name { names.append(n) }
+            if s.isGroup {
+                if s.name == nil {
+                    let firsts = try members(s.pk).map { self.name($0).split(separator: " ").first.map(String.init) ?? "" }.filter { !$0.isEmpty }
+                    names.append(firsts.count <= 3 ? firsts.joined(separator: ", ") : firsts.prefix(2).joined(separator: ", ") + " & \(firsts.count - 2) others")
+                    if firsts.count >= 2 { names.append(firsts.dropLast().joined(separator: ", ") + " & " + firsts.last!) }
+                }
+            } else {
+                names.append(name(s.jid))
+                if let p = phone(of: s.jid) { names.append(formatHandle(p)) }
+                if ownJIDs.contains(s.jid) { names = names.map { $0.hasSuffix("(You)") ? $0 : $0 + " (You)" } + ["Message yourself"] }
+            }
+            for n in Set(names) where !n.isEmpty { out.append(.init(chat: chat, name: n, people: [s.jid])) }
+        }
+        return out
+    }
+
     func chatJSON(_ s: SessionRow) throws -> JSON {
         let isSelf = ownJIDs.contains(s.jid)
         let participants: [JSON]

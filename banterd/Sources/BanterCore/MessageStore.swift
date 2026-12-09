@@ -494,24 +494,54 @@ public final class MessageStore {
         return set
     }
 
+    /// A group's members by first name (anyone not in Contacts by their whole number or address,
+    /// never its first word, "+1").
+    func memberFirstNames(_ handles: [String]) -> [String] {
+        handles.map { h -> String in
+            if let c = contacts.contact(forHandle: h), !c.name.isEmpty { return c.name.split(separator: " ").first.map(String.init) ?? c.name }
+            return formatHandle(h)
+        }.filter { !$0.isEmpty }
+    }
+
+    func chatName(_ c: ChatRow, handles: [String]) -> String {
+        if let n = c.displayName, !n.isEmpty { return n }
+        if c.style == 43 {
+            let names = memberFirstNames(handles)
+            return names.count <= 3 ? names.joined(separator: ", ") : names.prefix(2).joined(separator: ", ") + " & \(names.count - 2) others"
+        }
+        return displayName(handle: handles.first ?? c.identifier)
+    }
+
+    /// The newest chats with the names Messages' conversation list may show for them, to tell
+    /// which chat a row is: banter's own name, and for an unnamed group the lists Messages
+    /// writes ("Lena & Max", "Lena, Max & Sam").
+    public func typingCandidates(limit: Int = 120) throws -> [ChatListTyping.Candidate] {
+        let rows = try db.query(chatSelect + """
+            , MAX(j.message_date) AS last_date
+            FROM chat c JOIN chat_message_join j ON j.chat_id = c.ROWID
+            GROUP BY c.ROWID ORDER BY last_date DESC LIMIT ?
+            """, [.int(Int64(limit))])
+        var out: [ChatListTyping.Candidate] = []
+        for r in rows {
+            let c = chatRow(r)
+            let handles = try participants(chatRowID: c.rowid)
+            let people = handles.map { contacts.contact(forHandle: $0)?.id ?? Handles.key($0) }
+            var names = [chatName(c, handles: handles)]
+            if c.style == 43, (c.displayName ?? "").isEmpty {
+                let firsts = memberFirstNames(handles)
+                if firsts.count >= 2 { names.append(firsts.dropLast().joined(separator: ", ") + " & " + firsts.last!) }
+            }
+            if c.style != 43, let h = handles.first ?? c.identifier { names.append(formatHandle(h)) }
+            for n in Set(names) { out.append(.init(chat: c.guid, name: n, people: people)) }
+        }
+        return out
+    }
+
     func chatJSON(_ c: ChatRow) throws -> JSON {
         let handles = try participants(chatRowID: c.rowid)
         let isGroup = c.style == 43
         let people = handles.map { person(handle: $0) }
-        var name = c.displayName ?? ""
-        if name.isEmpty {
-            if isGroup {
-                // A contact by first name; anyone else by their whole number or address, never
-                // its first word ("+1").
-                let names = handles.map { h -> String in
-                    if let c = contacts.contact(forHandle: h), !c.name.isEmpty { return c.name.split(separator: " ").first.map(String.init) ?? c.name }
-                    return formatHandle(h)
-                }.filter { !$0.isEmpty }
-                name = names.count <= 3 ? names.joined(separator: ", ") : names.prefix(2).joined(separator: ", ") + " & \(names.count - 2) others"
-            } else {
-                name = displayName(handle: handles.first ?? c.identifier)
-            }
-        }
+        let name = chatName(c, handles: handles)
         var photo: JSON = .object([("kind", .string("none")), ("hash", .null)])
         if isGroup, let g = groupPhotoGUID(c.properties),
            let a = try db.query("SELECT guid, total_bytes FROM attachment WHERE guid = ?", [.text(g)]).first {

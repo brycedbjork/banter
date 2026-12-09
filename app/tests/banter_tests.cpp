@@ -1134,6 +1134,63 @@ private slots:
         QVERIFY(backend.messageActions(guid).value("reactAvailable").toBool());
     }
 
+    void typingShowsWhoAndIsThrottled() {
+        FakeMac mac;
+        Backend backend(mac.config());
+        backend.notifier()->setEnabled(false);
+        backend.start();
+        QVERIFY(waitLive(backend));
+        const QString lisbon = "whatsapp:120363000000000001@g.us";
+        auto preview = [&](const QString &guid) {
+            for (const QVariantMap &row : backend.chatModel()->rows())
+                if (row.value("guid").toString() == guid)
+                    return row.value("preview").toString();
+            return QString();
+        };
+        // A WhatsApp group names who's typing, in the list and in the thread.
+        mac.inject({{"cmd", "typing"}, {"chat", lisbon}, {"who", "Inês Duarte"}});
+        QTRY_COMPARE(preview(lisbon), QString("Inês is typing…"));
+        backend.openChat(lisbon);
+        QCOMPARE(backend.typingName(), QString("Inês"));
+        // Without a name a group says someone; a 1:1 the person.
+        mac.inject({{"cmd", "typing"}, {"chat", lisbon}});
+        QTRY_COMPARE(preview(lisbon), QString("typing…"));
+        QCOMPARE(backend.typingName(), QString("Someone"));
+        mac.inject({{"cmd", "typing"}, {"chat", lisbon}, {"active", false}});
+        QTRY_VERIFY(backend.typingName().isEmpty());
+        mac.inject({{"cmd", "typing"}, {"chat", Maya}});
+        QTRY_COMPARE(preview(Maya), QString("typing…"));
+
+        // Outgoing: WhatsApp's isn't built, so nothing goes out for it.
+        backend.setTyping(true);
+        backend.setTyping(false);
+        QTest::qWait(300);
+        QCOMPARE(mac.requests("typing.set").size(), 0);
+        // In Messages a burst of keystrokes sends one typing.set, and a stop
+        // right after waits out the 2 s gap.
+        backend.openChat(Maya);
+        for (int i = 0; i < 5; ++i) {
+            backend.setTyping(true);
+            backend.setTyping(false);
+            backend.setTyping(true);
+        }
+        QTRY_COMPARE(mac.requests("typing.set").size(), 1);
+        backend.setTyping(false);
+        QTest::qWait(600);
+        QCOMPARE(mac.requests("typing.set").size(), 1);
+        QTRY_COMPARE_WITH_TIMEOUT(mac.requests("typing.set").size(), 2, 4000);
+        QCOMPARE(mac.requests("typing.set").last().value("params").toObject().value("on").toBool(), false);
+        // Leaving the chat stops it at once.
+        backend.setTyping(true);
+        QTest::qWait(2100);
+        QTRY_COMPARE(mac.requests("typing.set").size(), 3);
+        backend.openChat(Dad);
+        QTRY_COMPARE(mac.requests("typing.set").size(), 4);
+        const QJsonObject stop = mac.requests("typing.set").last().value("params").toObject();
+        QCOMPARE(stop.value("chat").toString(), Maya);
+        QCOMPARE(stop.value("on").toBool(), false);
+    }
+
     void editAndUnsendFollowMessagesWindows() {
         FakeMac mac;
         Backend backend(mac.config());

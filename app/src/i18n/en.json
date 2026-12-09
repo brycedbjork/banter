@@ -7,6 +7,7 @@
   "%1 held": "%1 held",
   "%1 is locked. banterd still sends, and banter shows each as sent only once it's in Messages.": "%1 is locked. banterd still sends, and banter shows each as sent only once it's in Messages.",
   "%1 is typing": "%1 is typing",
+  "%1 is typing…": "%1 is typing…",
   "%1 left": "%1 left",
   "%1 min left · %n edits left": {
     "one": "%1 min left · %n edit left",

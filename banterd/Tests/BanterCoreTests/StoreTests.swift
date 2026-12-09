@@ -40,6 +40,16 @@ final class StoreTests: XCTestCase {
         XCTAssertEqual(c["photo"]?["kind"]?.string, "none")
     }
 
+    func testUnnamedGroupNamesStrangersByTheirWholeNumber() throws {
+        let f = try Fixture()
+        let c = try f.standardCast()
+        let g = "any;+;chat-strangers"
+        try f.chat(g, identifier: "chat-strangers", group: true, handles: ["+14155550199", "+17815550123", c.ada])
+        try f.message(g, .init(text: "hi all", sender: "+14155550199"))
+        let chat = try XCTUnwrap(try f.store().chat(guid: g))
+        XCTAssertEqual(chat["name"]?.string, "Ada, +1 (415) 555-0199, +1 (781) 555-0123")
+    }
+
     func testMessagePageFoldsEverything() throws {
         let f = try Fixture()
         let c = try f.standardCast()

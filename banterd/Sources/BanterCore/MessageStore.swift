@@ -501,7 +501,12 @@ public final class MessageStore {
         var name = c.displayName ?? ""
         if name.isEmpty {
             if isGroup {
-                let names = handles.map { displayName(handle: $0).split(separator: " ").first.map(String.init) ?? "" }.filter { !$0.isEmpty }
+                // A contact by first name; anyone else by their whole number or address, never
+                // its first word ("+1").
+                let names = handles.map { h -> String in
+                    if let c = contacts.contact(forHandle: h), !c.name.isEmpty { return c.name.split(separator: " ").first.map(String.init) ?? c.name }
+                    return formatHandle(h)
+                }.filter { !$0.isEmpty }
                 name = names.count <= 3 ? names.joined(separator: ", ") : names.prefix(2).joined(separator: ", ") + " & \(names.count - 2) others"
             } else {
                 name = displayName(handle: handles.first ?? c.identifier)

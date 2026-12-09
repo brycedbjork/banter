@@ -51,6 +51,9 @@ QString durationText(double seconds) {
     return QString("%1:%2").arg(s / 60).arg(s % 60, 2, 10, QChar('0'));
 }
 
+constexpr qint64 TypingGapMs = 2000;
+constexpr qint64 TypingIdleMs = 15000;
+
 const QStringList WriteMethods{"send.text", "send.file", "chat.create", "react", "reply", "edit", "unsend", "chat.markRead"};
 
 int deadlineSeconds(const QString &method) {
@@ -158,11 +161,20 @@ Backend::Backend(const Config &config, QObject *parent)
             }
         }
         if (expired) {
+            for (auto it = m_typingNames.begin(); it != m_typingNames.end();)
+                it = m_typing.contains(it.key()) ? std::next(it) : m_typingNames.erase(it);
             emit typingChanged();
             scheduleRebuild();
         }
+        // A pause in typing stops the indicator, as Messages' own composer does.
+        if (m_typingSent && m_typingWanted && m_typingKeyAt.isValid() && m_typingKeyAt.msecsTo(current) > TypingIdleMs) {
+            m_typingWanted = false;
+            flushTyping();
+        }
     });
     m_ticker.start();
+    m_typingFlush.setSingleShot(true);
+    connect(&m_typingFlush, &QTimer::timeout, this, &Backend::flushTyping);
 
     const QJsonObject saved = QJsonDocument::fromJson(m_store->meta("capabilities").toUtf8()).object();
     m_capabilities = saved.toVariantMap();
@@ -386,6 +398,7 @@ void Backend::onNotification(const QString &method, const QJsonObject &params) {
         }
         if (method == "message.added") {
             if (!fromMe && m_typing.remove(chatGuid)) {
+                m_typingNames.remove(chatGuid);
                 emit typingChanged();
             }
             if (fromMe) {
@@ -413,10 +426,17 @@ void Backend::onNotification(const QString &method, const QJsonObject &params) {
         refreshChats();
     } else if (method == "typing") {
         const QString chat = params.value("chat").toString();
-        if (params.value("active").toBool())
+        const QString who = params.value("who").toString();
+        if (params.value("active").toBool()) {
             m_typing[chat] = QDateTime::currentDateTimeUtc().addSecs(60);
-        else
+            if (who.isEmpty())
+                m_typingNames.remove(chat);
+            else
+                m_typingNames[chat] = who;
+        } else {
             m_typing.remove(chat);
+            m_typingNames.remove(chat);
+        }
         emit typingChanged();
         scheduleRebuild();
     } else if (method == "capabilities.changed") {
@@ -556,7 +576,9 @@ QVariantMap Backend::chatRow(const QJsonObject &chat) const {
                     {"sms", !typing && chat.value("service").toString() == "SMS"},
                     {"unread", chat.value("unread").toInt()},
                     {"typing", typing},
-                    {"preview", typing ? tr("typing…") : previewOf(last, chat, true)},
+                    {"preview", typing ? (isGroup && m_typingNames.contains(guid) ? tr("%1 is typing…").arg(firstName(m_typingNames.value(guid)))
+                                                                                     : tr("typing…"))
+                                       : previewOf(last, chat, true)},
                     {"time", formatListTime(last.value("sent").toString())},
                     {"pinned", chat.value("pinned").toBool() || chat.value("local_pinned").toBool()}};
 
@@ -1030,7 +1052,7 @@ QString Backend::typingName() const {
         return {};
     const QJsonObject chat = m_store->chat(m_currentChat);
     if (chat.value("is_group").toBool())
-        return tr("Someone");
+        return m_typingNames.contains(m_currentChat) ? firstName(m_typingNames.value(m_currentChat)) : tr("Someone");
     return firstName(chat.value("name").toString());
 }
 
@@ -1081,8 +1103,7 @@ void Backend::openChat(const QString &guid) {
 
 void Backend::setCurrentChat(const QString &guid) {
     if (guid != m_currentChat) {
-        if (m_typingSent)
-            setTyping(false);
+        stopTypingNow();
         m_currentChat = guid;
         m_threadLimit = 200;
         emit currentChatChanged();
@@ -1579,11 +1600,45 @@ QString Backend::downloadAttachment(const QString &guid) {
     return {};
 }
 
+// Called on every change to the composer's text: on while it holds text.
 void Backend::setTyping(bool on) {
-    if (on == m_typingSent || m_currentChat.isEmpty() || m_currentChat.startsWith("new:") || capability(capabilityKey("typing.set", m_currentChat)) != "ok")
+    if (on)
+        m_typingKeyAt = QDateTime::currentDateTimeUtc();
+    m_typingWanted = on;
+    flushTyping();
+}
+
+// Tells banterd what the composer wants, no more often than every 2 s: each
+// typing.set drives Messages' window on the Mac.
+void Backend::flushTyping() {
+    if (m_typingWanted == m_typingSent)
         return;
-    m_typingSent = on;
-    m_connection->request("typing.set", {{"chat", m_currentChat}, {"on", on}});
+    if (m_typingWanted && (m_currentChat.isEmpty() || m_currentChat.startsWith("new:")
+                           || capability(capabilityKey("typing.set", m_currentChat)) != "ok"))
+        return;
+    const QDateTime now = QDateTime::currentDateTimeUtc();
+    const qint64 since = m_typingSentAt.isValid() ? m_typingSentAt.msecsTo(now) : TypingGapMs;
+    if (since < TypingGapMs) {
+        if (!m_typingFlush.isActive())
+            m_typingFlush.start(int(TypingGapMs - since));
+        return;
+    }
+    if (m_typingWanted)
+        m_typingChat = m_currentChat;
+    m_typingSent = m_typingWanted;
+    m_typingSentAt = now;
+    m_connection->request("typing.set", {{"chat", m_typingChat}, {"on", m_typingSent}});
+}
+
+// Leaving a chat stops its indicator at once, whatever the throttle says.
+void Backend::stopTypingNow() {
+    m_typingWanted = false;
+    m_typingFlush.stop();
+    if (!m_typingSent)
+        return;
+    m_typingSent = false;
+    m_typingSentAt = QDateTime::currentDateTimeUtc();
+    m_connection->request("typing.set", {{"chat", m_typingChat}, {"on", false}});
 }
 
 void Backend::cancelOutbox(const QString &clientId) {

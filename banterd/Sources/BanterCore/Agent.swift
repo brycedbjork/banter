@@ -172,13 +172,16 @@ public final class AgentService {
     let whatsApp: WhatsAppDriver
     let session: () -> SessionState
     let requestGrants: () -> Void
+    let chatLists: ChatListReader?
     let sendQueue = DispatchQueue(label: "banterd.agent.send")
 
     /// requestGrants asks macOS for Automation and Accessibility as the agent itself, so the
     /// grants attach to banterd and not to the Terminal that runs `banterd grants`. Only that
     /// op prompts; nothing else the agent does ever asks.
     public init(sender: MessageSender, rich: RichActions, session: @escaping () -> SessionState,
-                requestGrants: @escaping () -> Void = {}, whatsApp: WhatsAppDriver = NotBuiltWhatsApp()) {
+                requestGrants: @escaping () -> Void = {}, whatsApp: WhatsAppDriver = NotBuiltWhatsApp(),
+                chatLists: ChatListReader? = nil) {
+        self.chatLists = chatLists
         self.sender = sender
         self.rich = rich
         self.whatsApp = whatsApp
@@ -297,10 +300,23 @@ public final class AgentService {
             }
             return ok()
         case "typing.status":
-            guard capabilities()["typing.set"] == "ok", let s = rich.typingStatus() else {
-                return .object([("known", .bool(false))])
+            // The chat Messages has open (its transcript), and every row on screen in both apps'
+            // chat lists. Nothing while the screen is locked or without the Accessibility grant.
+            let caps = capabilities()
+            let messagesUI = caps["typing.set"] == "ok"
+            let whatsAppUI = caps["whatsapp.send.text"] == "ok"
+            var out: [(String, JSON)] = []
+            if messagesUI, let s = rich.typingStatus() {
+                out += [("known", .bool(true)), ("chat", .str(s.chat)), ("active", .bool(s.active))]
+            } else {
+                out.append(("known", .bool(false)))
             }
-            return .object([("known", .bool(true)), ("chat", .str(s.chat)), ("active", .bool(s.active))])
+            if let chatLists, messagesUI || whatsAppUI {
+                let r = chatLists.typingRows(messages: messagesUI, whatsApp: whatsAppUI)
+                out.append(("rows", .array(r.rows.map { $0.json })))
+                out.append(("lists", .array(r.read.sorted().map(JSON.string))))
+            }
+            return .object(out)
         default:
             throw BanterError.bad("unknown op \(op)")
         }

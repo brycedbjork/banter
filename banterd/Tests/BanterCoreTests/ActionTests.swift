@@ -130,6 +130,8 @@ final class FakeUI: MessagesUI {
     func cancelOverlays() { if replyOpen { log.append("cancel reply view") }; replyOpen = false }
     func transcriptShowsTyping() -> Bool? { typing }
     func selectedChatTitle() -> String? { openChat }
+    var frontmost = false
+    func isFrontmost() -> Bool { frontmost }
     func sleep(_ seconds: TimeInterval) {}
     func newMessageIsOpen() -> Bool { composeOpen }
     func composeRecipients() -> [String] { composeOpen ? composeTo : [] }

@@ -280,7 +280,17 @@ private:
     bool m_windowActive = false;
     QString m_notice;
     int m_tick = 0;
+    // Outgoing typing: what the composer wants, what banterd was last told and
+    // for which chat, when, and the last keystroke. typing.set goes out at
+    // most every 2 s, and stops after 15 s without a keystroke.
     bool m_typingSent = false;
+    bool m_typingWanted = false;
+    QString m_typingChat;
+    QDateTime m_typingSentAt;
+    QDateTime m_typingKeyAt;
+    QTimer m_typingFlush;
+    void flushTyping();
+    void stopTypingNow();
 
     bool m_composing = false;
     QString m_beforeCompose; // the chat open when ctrl n was pressed

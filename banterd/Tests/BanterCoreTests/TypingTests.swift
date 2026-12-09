@@ -44,6 +44,10 @@ final class TypingTests: XCTestCase {
 
     func testWhatsAppRows() {
         XCTAssertEqual(ChatListTyping.typing(label: "Dot Sample, typing..., 16:51", phrases: whatsApp), "")
+        // WhatsApp 26.48: the row's label is the name, its value the subtitle and time.
+        XCTAssertEqual(ChatListTyping.typing(label: "Dot Sample", texts: ["typing..., 16:51"], phrases: whatsApp), "")
+        XCTAssertEqual(ChatListTyping.typing(label: "Lisbon trip", texts: ["Dot is typing..., 16:51, Muted"], phrases: whatsApp), "Dot")
+        XCTAssertNil(ChatListTyping.typing(label: "Lisbon trip", texts: ["Dot, see you at the gate, Yesterday, 2"], phrases: whatsApp))
         XCTAssertEqual(ChatListTyping.typing(label: "Lisbon trip", texts: ["Lisbon trip", "Dot is typing…", "16:51"], phrases: whatsApp), "Dot")
         XCTAssertEqual(ChatListTyping.typing(label: "Lisbon trip", texts: ["Lisbon trip, Ada is typing..., 16:51"], phrases: whatsApp), "Ada")
         XCTAssertNil(ChatListTyping.typing(label: "Lisbon trip", texts: ["Lisbon trip", "Ada: on my way", "16:51"], phrases: whatsApp))

@@ -5,7 +5,7 @@ import Foundation
 
 /// Reads typing from the chat lists on screen: Messages' conversation list (its rows' labels are
 /// "<name>, <last message or typing phrase>, <time>") and WhatsApp's "List of chats" (each row a
-/// button named for its chat, its subtitle in the label or in texts inside it). Reads only: no
+/// button named for its chat, with its subtitle and time as its value). Reads only: no
 /// window is raised, nothing scrolled, pressed or activated. The lists are found once and kept
 /// while they stay valid, so a poll costs one label read per visible row.
 public final class AXChatLists: ChatListReader {
@@ -94,16 +94,18 @@ public final class AXChatLists: ChatListReader {
         if whatsApp, let l = list("whatsapp", bundle: whatsAppBundleID, limit: 400, isWhatsAppList) {
             read.insert("whatsapp")
             for row in children(l) where role(row) == kAXButtonRole {
+                // The row's name is its label; its subtitle (the last message, or a typing phrase)
+                // and time are its value: "Lena is typing..., 16:51" (probed on WhatsApp 26.48).
                 let d = label(row)
-                // A label with the name alone keeps its subtitle in texts inside the row.
-                var texts: [String] = []
-                if d.components(separatedBy: ", ").count < 2 {
+                var texts = [text(row, kAXValueAttribute)].filter { !$0.isEmpty }
+                if texts.isEmpty {
+                    // A WhatsApp that keeps the subtitle in texts inside the row.
                     var queue = children(row)
                     var seen = 0
                     while !queue.isEmpty, seen < 16 {
                         let el = queue.removeFirst()
                         seen += 1
-                        for t in [text(el, kAXValueAttribute), text(el, kAXDescriptionAttribute), text(el, kAXTitleAttribute)] where !t.isEmpty { texts.append(t) }
+                        for t in [text(el, kAXValueAttribute), text(el, kAXDescriptionAttribute)] where !t.isEmpty { texts.append(t) }
                         queue.append(contentsOf: children(el))
                     }
                 }

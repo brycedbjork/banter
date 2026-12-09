@@ -3,17 +3,36 @@ import Foundation
 /// The phrases a chat list shows in place of a row's last message while someone is typing there:
 /// whole phrases ("typing...") and formats with the typer's name ("%@ is typing...").
 public struct TypingPhrases {
-    public var whole: [String]
+    public let whole: [String]
     /// Formats naming one typer ("%@ is typing"): the name is who.
-    public var single: [String]
+    public let single: [String]
     /// Formats naming several, or counting them ("%@ are typing", "%d people typing...").
-    public var several: [String]
+    public let several: [String]
+    let wholeSet: Set<String>
+    let compiled: [(parts: [String], names: [Bool], single: Bool)]
+    /// Text every phrase contains (a whole phrase, or a format's last literal piece), in both
+    /// spellings of the ellipsis: a label holding none of them can't hold a phrase. Polls run every
+    /// 2 s over every row on screen, so this keeps them cheap.
+    let needles: [String]
 
     public init(whole: [String], single: [String], several: [String] = []) {
         self.whole = whole
         self.single = single
         self.several = several
+        wholeSet = Set(whole.map(Self.norm))
+        compiled = single.map { let p = Self.pieces(Self.norm($0)); return (p.parts, p.names, true) }
+            + several.map { let p = Self.pieces(Self.norm($0)); return (p.parts, p.names, false) }
+        var n = Set<String>()
+        for w in wholeSet where !w.isEmpty { n.insert(w) }
+        for c in compiled {
+            let tail = c.parts.last?.trimmingCharacters(in: .whitespaces) ?? ""
+            n.insert(tail.isEmpty ? (c.parts.max { $0.count < $1.count } ?? "").trimmingCharacters(in: .whitespaces) : tail)
+        }
+        needles = n.filter { !$0.isEmpty }.flatMap { [$0, $0.replacingOccurrences(of: "...", with: "…")] }
     }
+
+    /// Whether `text` could hold a phrase at all.
+    public func mayMatch(_ text: String) -> Bool { needles.contains { text.contains($0) } }
 
     /// Messages' own, from ChatKit's string tables (MacStrings.load's raw strings), with English
     /// fallbacks. The Accessibility bundle calls an unnamed typer "Buddy".
@@ -68,9 +87,8 @@ public struct TypingPhrases {
     public func match(_ text: String) -> String? {
         let t = Self.norm(text)
         guard !t.isEmpty else { return nil }
-        if whole.contains(where: { Self.norm($0) == t }) { return "" }
-        for (f, isSingle) in single.map({ ($0, true) }) + several.map({ ($0, false) }) {
-            let (parts, names) = Self.pieces(Self.norm(f))
+        if wholeSet.contains(t) { return "" }
+        for (parts, names, isSingle) in compiled {
             guard names.count >= 1 else { continue }
             // The pieces in order, each placeholder at least one character.
             var rest = Substring(t)
@@ -106,6 +124,7 @@ public enum ChatListTyping {
     /// are other texts the row holds (its subtitle, where it isn't part of the label). The name
     /// (the label's first part) is never taken for the phrase.
     public static func typing(label: String, texts: [String] = [], phrases: TypingPhrases) -> String? {
+        guard phrases.mayMatch(label) || texts.contains(where: phrases.mayMatch) else { return nil }
         let parts = AXName.clean(label).components(separatedBy: ", ")
         for p in parts.dropFirst() { if let who = phrases.match(p) { return who } }
         for t in texts {

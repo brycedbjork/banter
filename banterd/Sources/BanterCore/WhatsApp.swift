@@ -752,27 +752,87 @@ public final class WhatsAppStore {
 
     /// Text and captions, case- and accent-insensitive, newest first, as (message, sent).
     public func searchDated(query: String, chat: String?, limit: Int) throws -> [(JSON, Date)] {
-        let q = fold(query.trimmingCharacters(in: .whitespacesAndNewlines))
-        guard !q.isEmpty else { throw BanterError.bad("empty query") }
+        guard !fold(query.trimmingCharacters(in: .whitespacesAndNewlines)).isEmpty else { throw BanterError.bad("empty query") }
+        return try find(MessageQuery(text: query, chat: chat), limit: limit)
+    }
+
+    /// Messages matching every part of a query, newest first, as (message, sent).
+    public func find(_ q: MessageQuery, limit: Int) throws -> [(JSON, Date)] {
+        let needle = q.text.map { fold($0.trimmingCharacters(in: .whitespacesAndNewlines)) }.flatMap { $0.isEmpty ? nil : $0 }
         var params: [SQLValue] = []
         var cond = ""
-        if let chat {
+        if let chat = q.chat {
             guard let j = WhatsAppID.jid(chat: chat), let s = try session(jid: j) else { throw BanterError.notFound("no chat \(chat)") }
-            cond = "AND m.ZCHATSESSION = ?"; params.append(.int(s.pk))
+            cond += " AND m.ZCHATSESSION = ?"; params.append(.int(s.pk))
         }
+        if needle != nil { cond += " AND (m.ZTEXT IS NOT NULL OR \(icol("ZTITLE")) IS NOT NULL)" }
+        if let a = q.after { cond += " AND m.ZMESSAGEDATE >= ?"; params.append(.double(a.timeIntervalSince1970 - AppleTime.referenceOffset)) }
+        if let b = q.before { cond += " AND m.ZMESSAGEDATE < ?"; params.append(.double(b.timeIntervalSince1970 - AppleTime.referenceOffset)) }
+        if let me = q.fromMe { cond += " AND IFNULL(m.ZISFROMME, 0) = ?"; params.append(.int(me ? 1 : 0)) }
+        let senders = Set(q.senders.map(Handles.key))
+        if !senders.isEmpty { cond += " AND IFNULL(m.ZISFROMME, 0) = 0" }
+        let lim = max(1, min(limit, 5000))
         var hits: [(Int64, Date)] = []
         try db.each("""
-            SELECT m.Z_PK AS pk, m.ZTEXT AS text, \(icol("ZTITLE")) AS title, m.ZMESSAGEDATE AS date, m.ZMESSAGETYPE AS type
+            SELECT m.Z_PK AS pk, m.ZTEXT AS text, \(icol("ZTITLE")) AS title, m.ZMESSAGEDATE AS date, m.ZMESSAGETYPE AS type,
+                   m.ZFROMJID AS fromjid, gm.ZMEMBERJID AS member, s.ZCONTACTJID AS chatjid, s.ZSESSIONTYPE AS stype
             FROM ZWAMESSAGE m LEFT JOIN ZWAMEDIAITEM i ON i.Z_PK = m.ZMEDIAITEM JOIN ZWACHATSESSION s ON s.Z_PK = m.ZCHATSESSION
-            WHERE \(Self.visibleSQL) AND m.ZMESSAGETYPE != 6 AND (m.ZTEXT IS NOT NULL OR \(icol("ZTITLE")) IS NOT NULL) AND \(sessionFilter) \(cond)
+            LEFT JOIN ZWAGROUPMEMBER gm ON gm.Z_PK = m.ZGROUPMEMBER
+            WHERE \(Self.visibleSQL) AND m.ZMESSAGETYPE != 6 AND \(sessionFilter) \(cond)
             ORDER BY m.ZMESSAGEDATE DESC
             """, params) { r in
-            let hay = [r.string("text"), r.string("title")].compactMap { $0 }.joined(separator: " ")
-            if fold(hay).contains(q), let pk = r.int("pk") { hits.append((pk, Self.date(Self.double(r, "date")) ?? .distantPast)) }
-            return hits.count < max(1, min(limit, 200))
+            guard let pk = r.int("pk") else { return true }
+            if !senders.isEmpty {
+                let chatJID = r.string("chatjid") ?? ""
+                let jid = r.int("stype") == 1 ? (r.string("member") ?? r.string("fromjid").flatMap { $0 == chatJID ? nil : $0 }) : chatJID
+                guard let jid, let p = phone(of: jid), senders.contains(Handles.key(p)) else { return true }
+            }
+            if let needle {
+                let hay = [r.string("text"), r.string("title")].compactMap { $0 }.joined(separator: " ")
+                if !fold(hay).contains(needle) { return true }
+            }
+            hits.append((pk, Self.date(Self.double(r, "date")) ?? .distantPast))
+            return hits.count < lim
         }
         let msgs = try messages(pks: hits.map { $0.0 })
         return zip(msgs, hits.map { $0.1 }).map { ($0, $1) }
+    }
+
+    /// The messages just after one in its chat, oldest first.
+    public func messagesAfter(chat: String, afterRowID: Int64, limit: Int) throws -> [JSON] {
+        guard let j = WhatsAppID.jid(chat: chat), let s = try session(jid: j) else { throw BanterError.notFound("no chat \(chat)") }
+        let pks = try db.query("SELECT m.Z_PK AS pk FROM ZWAMESSAGE m WHERE m.ZCHATSESSION = ? AND m.ZSORT > ? AND \(Self.visibleSQL) ORDER BY m.ZSORT ASC LIMIT ?",
+                               [.int(s.pk), .int(afterRowID - WhatsAppID.rowidBase), .int(Int64(max(1, min(limit, 200))))])
+            .compactMap { $0.int("pk") }
+        return try messages(pks: pks)
+    }
+
+    /// One-to-one chats with a person: by their phone number, or by a name WhatsApp or Contacts
+    /// gives them. Newest first, as (chat id, name, phone).
+    public func findPeople(_ query: String, limit: Int = 10) throws -> [(chat: String, name: String, phone: String?)] {
+        let q = fold(query.trimmingCharacters(in: .whitespacesAndNewlines))
+        let qd = ContactBook.digits(query)
+        guard !q.isEmpty else { return [] }
+        var out: [(chat: String, name: String, phone: String?)] = []
+        let rows = try db.query(sessionSelect + " WHERE \(sessionFilter) AND s.ZSESSIONTYPE = 0 ORDER BY s.ZLASTMESSAGEDATE DESC")
+        for r in rows {
+            let s = sessionRow(r)
+            let phone = phone(of: s.jid)
+            let names = [name(s.jid), s.name, people[s.jid]?.name, pushNames[s.jid]].compactMap { $0 }
+            let byPhone = qd.count >= 4 && phone.map { ContactBook.digits($0).contains(qd) } == true
+            guard byPhone || names.contains(where: { fold($0).contains(q) }) else { continue }
+            out.append((WhatsAppID.chat(s.jid), name(s.jid), phone))
+            if out.count >= limit { break }
+        }
+        return out
+    }
+
+    /// One-to-one chats with whoever has this phone number, newest first.
+    public func chats(withPhone handle: String) throws -> [String] {
+        let key = Handles.key(handle)
+        guard !key.isEmpty, !handle.contains("@") else { return [] }
+        return try db.query(sessionSelect + " WHERE \(sessionFilter) AND s.ZSESSIONTYPE = 0 ORDER BY s.ZLASTMESSAGEDATE DESC")
+            .map(sessionRow).filter { r in phone(of: r.jid).map(Handles.key) == key }.map { WhatsAppID.chat($0.jid) }
     }
 
     // MARK: attachments and photos

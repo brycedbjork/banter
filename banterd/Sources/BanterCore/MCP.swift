@@ -46,27 +46,36 @@ public final class MCPServer {
                  ("description", .string("List conversations on the Mac, newest activity first: Messages (iMessage, SMS, RCS) and WhatsApp, each with its service, name, unread count and last message.")),
                  ("annotations", .object([("readOnlyHint", .bool(true))])),
                  ("inputSchema", schema([("limit", prop("integer", "How many (default 20, max 200)")),
-                                         ("query", prop("string", "Only chats whose name or participants match"))]))]),
+                                         ("query", prop("string", "Only chats whose name or participants match")),
+                                         ("service", prop("string", "Only this service: messages (iMessage, SMS, RCS) or whatsapp"))]))]),
         .object([("name", .string("read_chat")),
-                 ("description", .string("Read messages from one conversation, oldest first within the page. Identify it by chat id (WhatsApp chats start with whatsapp:), or by a phone number, email or contact name. Reading never marks anything read.")),
+                 ("description", .string("Read messages from one conversation, oldest first within the page. Identify it by chat id (WhatsApp chats start with whatsapp:), or by a phone number, email or contact name (their Messages chat, else their WhatsApp chat; service picks one). Or give around, a message guid, for the messages either side of it. Reading never marks anything read.")),
                  ("annotations", .object([("readOnlyHint", .bool(true))])),
                  ("inputSchema", schema([("chat", prop("string", "Chat id from list_chats")),
                                          ("with", prop("string", "Phone number, email or contact name, instead of chat")),
+                                         ("service", prop("string", "With with: messages or whatsapp, for that person's chat on that service")),
                                          ("limit", prop("integer", "How many messages (default 30, max 200)")),
-                                         ("before_rowid", prop("integer", "Page back: only messages older than this rowid"))]))]),
+                                         ("before_rowid", prop("integer", "Page back: only messages older than this rowid")),
+                                         ("around", prop("string", "A message guid (from search_messages or read_chat): that message with the ones before and after it, in its chat")),
+                                         ("context", prop("integer", "With around: how many messages on each side (default 10, max 100)"))]))]),
         .object([("name", .string("search_messages")),
-                 ("description", .string("Search message text in Messages and WhatsApp (case- and accent-insensitive), newest first.")),
+                 ("description", .string("Find messages in Messages and WhatsApp, newest first: by text (case- and accent-insensitive, captions too), chat, sender and time. Give query or any filter; every one given must match. Page with offset. Each hit has its chat and guid; read_chat around that guid shows the conversation around it.")),
                  ("annotations", .object([("readOnlyHint", .bool(true))])),
                  ("inputSchema", schema([("query", prop("string", "Words to find")),
                                          ("chat", prop("string", "Only in this chat id")),
-                                         ("limit", prop("integer", "Default 20, max 200"))], required: ["query"]))]),
+                                         ("from", prop("string", "Only from this person (phone number, email or contact name), or me for my own")),
+                                         ("after", prop("string", "Only messages sent at or after this time: ISO 8601, or a date (YYYY-MM-DD, midnight on the Mac)")),
+                                         ("before", prop("string", "Only messages sent before this time, as after")),
+                                         ("service", prop("string", "Only this service: messages or whatsapp")),
+                                         ("limit", prop("integer", "Default 20, max 200")),
+                                         ("offset", prop("integer", "Skip this many of the newest hits, for the next page (max 2000)"))]))]),
         .object([("name", .string("get_attachment")),
-                 ("description", .string("Fetch an attachment by guid. Images come back as an image (thumb by default); other files as their path and details on the Mac.")),
+                 ("description", .string("Fetch an attachment by guid (Messages or WhatsApp). Images come back as an image (thumb by default); other files (video, audio, documents) as their path and details on the Mac. Only media the Mac has downloaded: WhatsApp media its app hasn't fetched isn't there yet.")),
                  ("annotations", .object([("readOnlyHint", .bool(true))])),
                  ("inputSchema", schema([("guid", prop("string", "Attachment guid from read_chat")),
                                          ("variant", prop("string", "thumb (default), jpeg or original"))], required: ["guid"]))]),
         .object([("name", .string("find_contact")),
-                 ("description", .string("Find people in Contacts by name, phone or email, with their handles and recent chats.")),
+                 ("description", .string("Find people by name, phone or email: in Contacts, and on WhatsApp (its own names for people who aren't in Contacts), with their handles and their one-to-one chats on both services, newest first.")),
                  ("annotations", .object([("readOnlyHint", .bool(true))])),
                  ("inputSchema", schema([("query", prop("string", "Name, phone number or email")),
                                          ("limit", prop("integer", "Default 10"))], required: ["query"]))]),
@@ -75,11 +84,12 @@ public final class MCPServer {
                  ("annotations", .object([("readOnlyHint", .bool(true))])),
                  ("inputSchema", schema([]))]),
         .object([("name", .string("send_message")),
-                 ("description", .string("Send a text, or a file by its path on the Mac, through Messages: to an existing conversation, or to one person or several, starting the conversation (a group for several) when there isn't one. Several people who already have a group with exactly them get that group. A WhatsApp chat id (whatsapp:…) sends through WhatsApp for Mac instead (text and files, one-to-one chats and groups). Waits until the message appears in the app's database.")),
+                 ("description", .string("Send a text, or a file by its path on the Mac, through Messages: to an existing conversation, or to one person or several, starting the conversation (a group for several) when there isn't one. Several people who already have a group with exactly them get that group. A WhatsApp chat id (whatsapp:…), or a person with service whatsapp, sends through WhatsApp for Mac instead (text and files, one-to-one chats and groups that already exist). An audio file goes as a file, not a voice note. Waits until the message appears in the app's database.")),
                  ("annotations", .object([("readOnlyHint", .bool(false)), ("destructiveHint", .bool(false))])),
                  ("inputSchema", schema([("to", prop("string", "Chat id (Messages or whatsapp:…); or a phone number, email or contact name; several people separated by commas for a group")),
                                          ("text", prop("string", "Text to send")),
                                          ("file_path", prop("string", "Absolute path of a file on the Mac to send (existing conversations only)")),
+                                         ("service", prop("string", "whatsapp: send to this one person's WhatsApp chat (to is their phone number or name)")),
                                          ("allow_sms", prop("boolean", "Starting a conversation with someone not on iMessage: send it as a text message (SMS/RCS) instead of refusing")),
                                          ("client_id", prop("string", "Optional idempotency key: a retry with the same key never sends twice"))], required: ["to"]))]),
     ]
@@ -98,13 +108,14 @@ public final class MCPServer {
             return ok(.object([("protocolVersion", .string(pv)),
                                ("capabilities", .object([("tools", .object([("listChanged", .bool(false))]))])),
                                ("serverInfo", .object([("name", .string("banterd")), ("version", .string(BanterVersion.version))])),
-                               ("instructions", .string("Messages and WhatsApp on this Mac. Read tools are passive. send_message needs approval; it also starts new conversations and groups in Messages."))]))
+                               ("instructions", .string("Messages (iMessage, SMS, RCS) and WhatsApp on this Mac. Read tools are passive. search_messages finds by text, person and time; read_chat around a guid shows the conversation there. send_message needs approval; it also starts new conversations and groups in Messages."))]))
         case "notifications/initialized", "notifications/cancelled": return nil
         case "ping": return ok(.object([]))
         case "tools/list": return ok(.object([("tools", .array(Self.tools))]))
         case "tools/call":
             let name = req["params"]?["name"]?.string ?? ""
             let args = req["params"]?["arguments"] ?? .object([])
+            whatsApp?.reloadNames()
             do {
                 return ok(try call(name, args))
             } catch let e as BanterError {
@@ -197,16 +208,65 @@ public final class MCPServer {
         return first
     }
 
+    /// An ISO 8601 time, or a date alone as midnight where the Mac is.
+    func time(_ v: JSON?, _ name: String) throws -> Date? {
+        guard let raw = v?.string?.trimmingCharacters(in: .whitespaces), !raw.isEmpty else { return nil }
+        if let d = AppleTime.parseISO(raw) { return d }
+        let p = raw.split(separator: "-").compactMap { Int($0) }
+        if raw.count == 10, p.count == 3, let d = Calendar.current.date(from: DateComponents(year: p[0], month: p[1], day: p[2])) { return d }
+        throw BanterError.bad("\(name) isn't a time: use ISO 8601 (2026-12-04T09:00:00Z) or a date (2026-12-04)")
+    }
+
+    /// A service filter: "messages", "whatsapp" or nil for both.
+    func service(_ v: JSON?) throws -> String? {
+        guard let raw = v?.string?.lowercased(), !raw.isEmpty else { return nil }
+        switch raw {
+        case "messages", "imessage", "sms", "rcs": return "messages"
+        case "whatsapp": return "whatsapp"
+        default: throw BanterError.bad("service is messages or whatsapp")
+        }
+    }
+
+    /// Everyone a person could be writing from: a phone number or email as given, else every
+    /// handle of the contacts and WhatsApp people the name matches.
+    func senderHandles(_ who: String) throws -> [String] {
+        if let h = Handles.normalize(who) { return [h] }
+        var out = contacts.search(who, limit: 10).flatMap { $0.handles }
+        out += ((try? whatsApp?.findPeople(who, limit: 10)) ?? []).compactMap { $0.phone }
+        guard !out.isEmpty else { throw BanterError.notFound("no contact matches \(who)") }
+        return out
+    }
+
+    /// A person's one-to-one WhatsApp chat: by phone number, by their Contacts card's numbers,
+    /// or by WhatsApp's name for them.
+    func whatsAppChat(_ who: String) throws -> String {
+        guard let w = whatsApp else { throw BanterError.notFound("this Mac has no WhatsApp store") }
+        if WhatsAppID.isWhatsApp(who) { return who }
+        if let h = Handles.normalize(who) {
+            if let c = try w.chats(withPhone: h).first { return c }
+            throw BanterError.notFound("no WhatsApp chat with \(who)")
+        }
+        for c in contacts.search(who, limit: 5) {
+            for h in c.handles { if let chat = try w.chats(withPhone: h).first { return chat } }
+        }
+        let found = try w.findPeople(who, limit: 5)
+        guard !found.isEmpty else { throw BanterError.notFound("no WhatsApp chat with \(who)") }
+        guard found.count == 1 else { throw BanterError.bad("\(found.count) WhatsApp chats match \(who): give a phone number or chat id") }
+        return found[0].chat
+    }
+
     func call(_ name: String, _ a: JSON) throws -> JSON {
         switch name {
         case "list_chats":
             let limit = Int(min(max(a["limit"]?.int ?? 20, 1), 200))
             let q = a["query"]?.string.map(fold)
+            let svc = try service(a["service"])
             var out: [JSON] = []
             var before: Date?
             while out.count < limit {
-                let (chats, more) = try mergedChats(limit: q == nil ? limit : 100, before: before)
+                let (chats, more) = try mergedChats(limit: q == nil && svc == nil ? limit : 100, before: before)
                 for c in chats {
+                    if let svc, (c["service"]?.string == "WhatsApp") != (svc == "whatsapp") { continue }
                     if let q {
                         let hay = fold((c["name"]?.string ?? "") + " " + (c["participants"]?.array ?? []).map { ($0["name"]?.string ?? "") + " " + ($0["handle"]?.string ?? "") }.joined(separator: " "))
                         if !hay.contains(q) { continue }
@@ -216,13 +276,32 @@ public final class MCPServer {
                                         ("last_message", c["last_message"].map(brief) ?? .null)]))
                     if out.count >= limit { break }
                 }
-                guard more, q != nil, let last = chats.last?["last_message"]?["sent"]?.string, let d = AppleTime.parseISO(last) else { break }
+                guard more, q != nil || svc != nil, let last = chats.last?["last_message"]?["sent"]?.string, let d = AppleTime.parseISO(last) else { break }
                 before = d
             }
             return text(.object([("chats", .array(out))]))
         case "read_chat":
             let s = try db()
-            guard let who = a["chat"]?.string ?? a["with"]?.string else { throw BanterError.bad("give chat or with") }
+            if let around = a["around"]?.string {
+                let n = Int(min(max(a["context"]?.int ?? 10, 0), 100))
+                let wa = WhatsAppID.isWhatsApp(around)
+                if wa, whatsApp == nil { throw BanterError.notFound("this Mac has no WhatsApp store") }
+                guard let m = try (wa ? whatsApp!.message(guid: around) : s.message(guid: around)),
+                      let chat = m["chat"]?.string, let rowid = m["rowid"]?.int else { throw BanterError.notFound("no message \(around)") }
+                let before = try wa ? whatsApp!.messagesPage(chat: chat, beforeRowID: rowid + 1, limit: n + 1).0 : s.messagesPage(chat: chat, beforeRowID: rowid + 1, limit: n + 1).0
+                var after: [JSON] = []
+                if n > 0 { after = try wa ? whatsApp!.messagesAfter(chat: chat, afterRowID: rowid, limit: n) : s.messagesAfter(chat: chat, afterRowID: rowid, limit: n) }
+                let c = try wa ? whatsApp!.chat(id: chat) : s.chat(guid: chat)
+                return text(.object([("chat", .string(chat)), ("name", c?["name"] ?? .null), ("service", c?["service"] ?? m["service"] ?? .null),
+                                     ("around", .string(around)), ("messages", .array((before + after).map(brief)))]))
+            }
+            guard var who = a["chat"]?.string ?? a["with"]?.string else { throw BanterError.bad("give chat, with or around") }
+            switch try service(a["service"]) {
+            case "whatsapp": who = try whatsAppChat(who)
+            case "messages": who = try resolveChat(s, who)
+            default:
+                if !WhatsAppID.isWhatsApp(who), (try? resolveChat(s, who)) == nil, whatsApp != nil, let wa = try? whatsAppChat(who) { who = wa }
+            }
             if WhatsAppID.isWhatsApp(who) {
                 guard let w = whatsApp else { throw BanterError.notFound("this Mac has no WhatsApp store") }
                 let (msgs, more) = try w.messagesPage(chat: who, beforeRowID: a["before_rowid"]?.int, limit: Int(min(max(a["limit"]?.int ?? 30, 1), 200)))
@@ -235,20 +314,29 @@ public final class MCPServer {
             let c = try s.chat(guid: chat)
             return text(.object([("chat", .string(chat)), ("name", c?["name"] ?? .null), ("messages", .array(msgs.map(brief))), ("more", .bool(more))]))
         case "search_messages":
-            guard let q = a["query"]?.string else { throw BanterError.bad("query is required") }
             let lim = Int(min(max(a["limit"]?.int ?? 20, 1), 200))
-            var msgs: [JSON]
-            if let c = a["chat"]?.string, WhatsAppID.isWhatsApp(c) {
-                guard let w = whatsApp else { throw BanterError.notFound("this Mac has no WhatsApp store") }
-                msgs = try w.searchDated(query: q, chat: c, limit: lim).map { $0.0 }
-            } else {
-                msgs = try db().search(query: q, chat: a["chat"]?.string, limit: lim)
-                if a["chat"]?.string == nil, let w = whatsApp {
-                    let dated = msgs.map { m in (m, m["sent"]?.string.flatMap(AppleTime.parseISO) ?? .distantPast) } + ((try? w.searchDated(query: q, chat: nil, limit: lim)) ?? [])
-                    msgs = dated.sorted { $0.1 > $1.1 }.prefix(lim).map { $0.0 }
-                }
+            let offset = Int(min(max(a["offset"]?.int ?? 0, 0), 2000))
+            var q = MessageQuery(text: a["query"]?.string.flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 },
+                                 chat: a["chat"]?.string, after: try time(a["after"], "after"), before: try time(a["before"], "before"))
+            if let from = a["from"]?.string?.trimmingCharacters(in: .whitespaces), !from.isEmpty {
+                if from.lowercased() == "me" { q.fromMe = true } else { q.senders = try senderHandles(from) }
             }
-            return text(.object([("messages", .array(msgs.map { m in brief(m).setting("chat", m["chat"] ?? .null).setting("service", m["service"] ?? .null) }))]))
+            guard q.text != nil || q.chat != nil || q.after != nil || q.before != nil || q.fromMe != nil || !q.senders.isEmpty else {
+                throw BanterError.bad("give query, or at least one of chat, from, after and before")
+            }
+            var svc = try service(a["service"])
+            if let c = q.chat { svc = WhatsAppID.isWhatsApp(c) ? "whatsapp" : "messages" }
+            let want = lim + offset + 1
+            var dated: [(JSON, Date)] = []
+            if svc != "whatsapp" { dated += try db().find(q, limit: want) }
+            if svc != "messages" {
+                if let w = whatsApp { dated += try w.find(q, limit: want) }
+                else if svc == "whatsapp" { throw BanterError.notFound("this Mac has no WhatsApp store") }
+            }
+            dated.sort { $0.1 > $1.1 }
+            let page = dated.dropFirst(offset).prefix(lim)
+            return text(.object([("messages", .array(page.map { m in brief(m.0).setting("chat", m.0["chat"] ?? .null).setting("service", m.0["service"] ?? .null) })),
+                                 ("more", .bool(dated.count > offset + lim))]))
         case "get_attachment":
             guard let guid = a["guid"]?.string else { throw BanterError.bad("guid is required") }
             let variant = a["variant"]?.string ?? "thumb"
@@ -277,8 +365,10 @@ public final class MCPServer {
         case "find_contact":
             guard let q = a["query"]?.string else { throw BanterError.bad("query is required") }
             let s = try db()
-            let found = contacts.search(q, limit: Int(min(max(a["limit"]?.int ?? 10, 1), 50)))
-            return text(.object([("contacts", .array(found.map { c in
+            let lim = Int(min(max(a["limit"]?.int ?? 10, 1), 50))
+            let found = contacts.search(q, limit: lim)
+            var listed = Set<String>()
+            var out: [JSON] = found.map { c in
                 let chats = c.handles.flatMap { h -> [String] in
                     let d = ContactBook.digits(h)
                     var cands = [h]
@@ -286,13 +376,23 @@ public final class MCPServer {
                     if !h.contains("@"), d.count >= 10 { cands.append("+" + d) }
                     return cands.flatMap { (try? s.chatRowIDs(handle: $0)) ?? [] }
                 }
+                var wa: [String] = []
+                for h in c.handles { for chat in (try? whatsApp?.chats(withPhone: h)) ?? [] where !wa.contains(chat) { wa.append(chat) } }
+                listed.formUnion(wa)
                 return .object([("contact_id", .string(c.id)), ("name", .string(c.name)), ("handles", .array(c.handles.map(JSON.string))),
-                                ("chats", .array(Array(Set(chats)).sorted().map(JSON.string)))])
-            }))]))
+                                ("chats", .array((Array(Set(chats)).sorted() + wa).map(JSON.string)))])
+            }
+            // People WhatsApp knows who aren't in Contacts.
+            for p in (try? whatsApp?.findPeople(q, limit: lim)) ?? [] where !listed.contains(p.chat) && out.count < lim {
+                listed.insert(p.chat)
+                out.append(.object([("contact_id", .null), ("name", .string(p.name)), ("handles", .array(p.phone.map { [JSON.string($0)] } ?? [])),
+                                    ("chats", .array([.string(p.chat)])), ("source", .string("WhatsApp"))]))
+            }
+            return text(.object([("contacts", .array(out))]))
         case "check_access":
             return text(Doctor(paths: paths).report())
         case "send_message":
-            let to: [String]
+            var to: [String]
             if let list = a["to"]?.array { to = list.compactMap { $0.string } }
             else if let one = a["to"]?.string { to = one.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty } }
             else { throw BanterError.bad("to is required") }
@@ -302,6 +402,10 @@ public final class MCPServer {
             let body = a["text"]?.string ?? ""
             let path = a["file_path"]?.string ?? ""
             guard !body.isEmpty || !path.isEmpty else { throw BanterError.bad("give text or file_path") }
+            if try service(a["service"]) == "whatsapp" {
+                guard to.count == 1 else { throw BanterError.bad("WhatsApp sends go to one chat: start new WhatsApp groups in WhatsApp") }
+                to = [try whatsAppChat(to[0])]
+            }
             if to.count == 1, WhatsAppID.isWhatsApp(to[0]) {
                 var sent: [JSON] = []
                 if !path.isEmpty { sent.append(try writes.sendLocalFile(chat: to[0], path: path, clientID: cid + "-file")) }

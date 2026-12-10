@@ -229,4 +229,12 @@ Outgoing files are staged in `~/Pictures/.banterd-outbox` (Messages is sandboxed
 
 ## MCP
 
-`banterd mcp` speaks MCP over stdio on the same core, for agents through Executor. Its tools are read-mostly: `list_chats`, `read_chat`, `search_messages`, `get_attachment`, `find_contact`, `check_access`, and `send_message` (text, and files by path on the Mac). `send_message`'s `to` is a chat id, or one or more people (phone numbers, emails or contact names, separated by commas): people who already have a conversation get it, and otherwise it starts one with `chat.create`, a group for several. `allow_sms` lets it start one as a text message. Its reads cover WhatsApp too (`whatsapp:` chat ids, with each message's `service`), and `send_message` to a `whatsapp:` chat id sends text there (files aren't built for WhatsApp). Executor gates `send_message` behind approval. It never exposes rich actions until those are built and tested for the app.
+`banterd mcp` speaks MCP over stdio on the same core, for agents through Executor. Its tools are read-mostly: `list_chats`, `read_chat`, `search_messages`, `get_attachment`, `find_contact`, `check_access`, and `send_message` (text, and files by path on the Mac). `send_message`'s `to` is a chat id, or one or more people (phone numbers, emails or contact names, separated by commas): people who already have a conversation get it, and otherwise it starts one with `chat.create`, a group for several. `allow_sms` lets it start one as a text message. Its reads cover WhatsApp too (`whatsapp:` chat ids, with each message's `service`), and `send_message` to a `whatsapp:` chat id, or to one person with `service: "whatsapp"`, sends text and files there (an audio file goes as a file, not a voice note). Executor gates `send_message` behind approval. It never exposes rich actions until those are built and tested for the app.
+
+It replaces a separate WhatsApp MCP, so its reads take what that one did:
+
+- `search_messages` takes `query` and any of `chat`, `from` (a person, or `me`), `after` and `before` (ISO 8601, or a date as midnight on the Mac), `service` (`messages` or `whatsapp`), `limit` and `offset`; every one given must match, newest first, with `more` when there's another page.
+- `read_chat` takes `around` (a message guid) and `context` (messages on each side, default 10) for the conversation around a hit. Its `with` finds the person's Messages chat, else their WhatsApp chat; `service` picks one.
+- `find_contact` lists each Contacts card's WhatsApp chats beside its Messages ones, and people WhatsApp knows who aren't in Contacts (`source: "WhatsApp"`).
+- `list_chats` takes `service`.
+- `get_attachment` serves only media the Mac has: WhatsApp media its app hasn't downloaded isn't fetched.

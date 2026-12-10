@@ -1974,6 +1974,64 @@ private slots:
         QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
     }
 
+    // In one column, "/" opens search whether nothing was ever open, search or
+    // help just closed, or a chat was just left with Esc.
+    void slashSearchesInTheNarrowLayout() {
+        QTemporaryDir dir;
+        Translator translator(dir.path() + "/language");
+        QCoreApplication::installTranslator(&translator);
+        Theme theme(dir.path());
+        FakeMac mac;
+        Backend backend(mac.config());
+        backend.notifier()->setEnabled(false);
+        backend.store()->setMeta("setup_done", "1");
+        AppController controller(false);
+        backend.start();
+        QVERIFY(waitLive(backend));
+
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.rootContext()->setContextProperty("app", &controller);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window);
+        window->resize(600, 800);
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        QTRY_VERIFY(!window->property("narrow").isNull() && window->property("narrow").toBool());
+        auto *search = window->findChild<QQuickItem *>("search");
+        auto *help = window->findChild<QQuickItem *>("help");
+        QVERIFY(search && help);
+        if (!backend.currentChat().isEmpty()) {
+            QTest::keyClick(window, Qt::Key_Escape); // back to the list
+            QTRY_VERIFY(backend.currentChat().isEmpty());
+        }
+
+        auto slashOpensSearch = [&]() {
+            QTest::keyClick(window, '/');
+            QTRY_VERIFY(search->isVisible());
+            QTest::keyClick(window, Qt::Key_Escape);
+            QTRY_VERIFY(!search->isVisible());
+        };
+        slashOpensSearch();
+        slashOpensSearch(); // and again, right after search closed
+
+        QTest::keyClick(window, '?');
+        QTRY_VERIFY(help->isVisible());
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!help->isVisible());
+        slashOpensSearch();
+
+        // Into a chat and back out with Esc.
+        QTest::keyClick(window, Qt::Key_Down);
+        QTRY_VERIFY(!backend.currentChat().isEmpty());
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(backend.currentChat().isEmpty());
+        slashOpensSearch();
+    }
+
     void closingTheWindowKeepsBanterRunning() {
         QTemporaryDir dir;
         Translator translator(dir.path() + "/language");

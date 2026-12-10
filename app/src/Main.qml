@@ -44,6 +44,16 @@ ApplicationWindow {
             thread.toast(message)
     }
 
+    // Where the keys go when an overlay closes or a chat is left: the open chat's
+    // composer, else the chat list's keys ("/", "?", arrows). The narrow layout
+    // has no composer on screen then, so focus mustn't be handed to it.
+    function restoreFocus() {
+        if (backend.currentChat !== "" || backend.composing)
+            thread.focusComposer()
+        else
+            listKeys.forceActiveFocus()
+    }
+
     function openChat(guid) {
         if (!guid)
             return
@@ -150,7 +160,7 @@ ApplicationWindow {
                 onImageRequested: (guid) => lightbox.open(guid)
                 onBackRequested: {
                     backend.closeChat()
-                    sidebar.forceActiveFocus()
+                    win.restoreFocus()
                 }
             }
         }
@@ -158,6 +168,7 @@ ApplicationWindow {
         // Keys for the list when no chat is open (narrow, or nothing chosen).
         Item {
             id: listKeys
+            objectName: "listKeys"
             focus: backend.currentChat === "" && !backend.composing && !win.overlayOpen
             Keys.onPressed: (event) => {
                 if (event.text === "/") { search.show(false); event.accepted = true }
@@ -173,7 +184,7 @@ ApplicationWindow {
             objectName: "lightbox"
             anchors.fill: parent
             z: 50
-            onClosed: thread.focusComposer()
+            onClosed: win.restoreFocus()
         }
 
         KeysOverlay {
@@ -181,6 +192,7 @@ ApplicationWindow {
             objectName: "help"
             anchors.fill: parent
             visible: false
+            onVisibleChanged: if (!visible) win.restoreFocus()
         }
 
         SearchPalette {
@@ -195,7 +207,7 @@ ApplicationWindow {
                     thread.showMessage(index)
             }
             onChosen: (chat) => win.openChat(chat)
-            onClosed: thread.focusComposer()
+            onClosed: win.restoreFocus()
         }
 
         FirstRunPane {
@@ -226,7 +238,7 @@ ApplicationWindow {
                         Qt.quit()
                     } else if (event.key === Qt.Key_Escape) {
                         quitConfirm.visible = false
-                        thread.focusComposer()
+                        win.restoreFocus()
                     }
                     event.accepted = true
                 }

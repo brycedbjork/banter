@@ -636,36 +636,61 @@ public final class MessageStore {
 
     /// Decoded text, case- and accent-insensitive, newest first.
     public func search(query: String, chat: String?, limit: Int) throws -> [JSON] {
-        let q = fold(query.trimmingCharacters(in: .whitespacesAndNewlines))
-        guard !q.isEmpty else { throw BanterError.bad("empty query") }
-        let lim = max(1, min(limit, 200))
+        guard !fold(query.trimmingCharacters(in: .whitespacesAndNewlines)).isEmpty else { throw BanterError.bad("empty query") }
+        return try find(MessageQuery(text: query, chat: chat), limit: limit).map { $0.0 }
+    }
+
+    /// Messages matching every part of a query, newest first, as (message, sent).
+    public func find(_ q: MessageQuery, limit: Int) throws -> [(JSON, Date)] {
+        let needle = q.text.map { fold($0.trimmingCharacters(in: .whitespacesAndNewlines)) }.flatMap { $0.isEmpty ? nil : $0 }
+        let lim = max(1, min(limit, 5000))
         var params: [SQLValue] = []
         var join = ""
-        if let chat {
+        var cond = ""
+        if let chat = q.chat {
             guard let c = try chatRow(guid: chat) else { throw BanterError.notFound("no chat \(chat)") }
             join = "JOIN chat_message_join j ON j.message_id = m.ROWID AND j.chat_id = ?"
             params.append(.int(c.rowid))
         }
+        if needle != nil { cond += " AND (m.text IS NOT NULL OR \(mcol("attributedBody")) IS NOT NULL)" }
+        if let a = q.after { cond += " AND m.date >= ?"; params.append(.int(AppleTime.chatDBValue(from: a))) }
+        if let b = q.before { cond += " AND m.date < ?"; params.append(.int(AppleTime.chatDBValue(from: b))) }
+        if let me = q.fromMe { cond += " AND m.is_from_me = ?"; params.append(.int(me ? 1 : 0)) }
+        let senders = Set(q.senders.map(Handles.key))
+        if !senders.isEmpty { cond += " AND m.is_from_me = 0" }
         var hits: [Int64] = []
         try db.each("""
-            SELECT m.ROWID AS rowid, m.text, \(mcol("attributedBody")) AS attributedBody,
-                   (SELECT chat_id FROM chat_message_join WHERE message_id = m.ROWID LIMIT 1) AS cid FROM message m \(join)
-            WHERE (m.text IS NOT NULL OR \(mcol("attributedBody")) IS NOT NULL) AND \(visibleFilter)
+            SELECT m.ROWID AS rowid, m.text, \(mcol("attributedBody")) AS attributedBody, h.id AS handle,
+                   (SELECT chat_id FROM chat_message_join WHERE message_id = m.ROWID LIMIT 1) AS cid
+            FROM message m \(join) LEFT JOIN handle h ON h.ROWID = m.handle_id
+            WHERE \(visibleFilter) \(cond)
             ORDER BY m.ROWID DESC
             """, params) { r in
+            guard let id = r.int("rowid") else { return true }
+            if !senders.isEmpty, !senders.contains(Handles.key(r.string("handle") ?? "")) { return true }
             var text = r.string("text")
             if text == nil || text?.isEmpty == true, let b = r.data("attributedBody") {
                 text = AttributedBody.decode(b)?.plainText
             }
-            if let t = text, fold(t).contains(q), let id = r.int("rowid") {
-                // A text-fallback tapback that folds is a reaction, not a hit.
-                if FallbackReactions.parse(t) == nil || (try? withoutFolded([(id, r.int("cid"), t)]).isEmpty) != true {
-                    hits.append(id)
-                }
-            }
+            if let needle, !(text.map { fold($0).contains(needle) } ?? false) { return true }
+            // A text-fallback tapback that folds is a reaction, not a message.
+            if let t = text, FallbackReactions.parse(t) != nil, (try? withoutFolded([(id, r.int("cid"), t)]).isEmpty) == true { return true }
+            hits.append(id)
             return hits.count < lim
         }
-        return try messages(rowids: hits)
+        return try messages(rowids: hits).map { m in (m, m["sent"]?.string.flatMap(AppleTime.parseISO) ?? .distantPast) }
+    }
+
+    /// The messages just after one in its chat, oldest first.
+    public func messagesAfter(chat: String, afterRowID: Int64, limit: Int) throws -> [JSON] {
+        guard let c = try chatRow(guid: chat) else { throw BanterError.notFound("no chat \(chat)") }
+        let lim = max(1, min(limit, 200))
+        let rows = try db.query("""
+            SELECT m.ROWID AS rowid, m.text FROM chat_message_join j JOIN message m ON m.ROWID = j.message_id
+            WHERE j.chat_id = ? AND m.ROWID > ? AND \(visibleFilter) ORDER BY m.ROWID ASC LIMIT ?
+            """, [.int(c.rowid), .int(afterRowID), .int(Int64(lim * 2))])
+        let ids = try withoutFolded(rows.compactMap { r in r.int("rowid").map { ($0, c.rowid, r.string("text")) } })
+        return try messages(rowids: Array(ids.prefix(lim)))
     }
 
     // MARK: attachments and photos

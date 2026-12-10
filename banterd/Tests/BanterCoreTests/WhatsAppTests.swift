@@ -552,6 +552,87 @@ final class FakeWhatsApp: WhatsAppDriver {
     }
 }
 
+final class WhatsAppMCPTests: XCTestCase {
+    func tool(_ m: MCPServer, _ name: String, _ args: [(String, JSON)]) throws -> JSON {
+        let line = JSON.object([("jsonrpc", .string("2.0")), ("id", .int(9)), ("method", .string("tools/call")),
+                                ("params", .object([("name", .string(name)), ("arguments", .object(args))]))]).serialized()
+        let r = try XCTUnwrap(m.handle(line)?["result"])
+        let text = r["content"]?[0]?["text"]?.string ?? ""
+        if r["isError"]?.bool == true { return .object([("error", .string(text))]) }
+        return (try? JSON.parse(text)) ?? .string(text)
+    }
+
+    func texts(_ j: JSON) -> [String?] { j["messages"]?.array?.map { $0["text"]?.string } ?? [] }
+
+    /// What the old WhatsApp MCP offered: filters by sender and time, paging, the conversation
+    /// around a hit, and WhatsApp people who aren't in Contacts.
+    func testSearchFiltersContextAndWhatsAppPeople() throws {
+        let f = try Fixture()
+        let c = try f.standardCast()
+        let wa = try WAFixture(f)
+        let w = try wa.cast()
+        let now = Date()
+        func ago(_ days: Double) -> Int64 { AppleTime.chatDBValue(from: now.addingTimeInterval(-days * 86400)) }
+        try f.message(c.adaChat, .init(text: "one", sender: c.ada, date: ago(5)))
+        let mid = try f.message(c.adaChat, .init(text: "two cabin", fromMe: true, date: ago(4)))
+        try f.message(c.adaChat, .init(text: "three", sender: c.ada, date: ago(3)))
+        try f.message(c.group, .init(text: "cabin snacks", sender: c.cleo, date: ago(2)))
+        try wa.message(w.groupSession, .init(text: "cabin sauna", member: w.adaMember, fromJID: w.group, date: now.addingTimeInterval(-86400)))
+        let dot = try wa.message(w.dotSession, .init(text: "hello from dot", fromJID: w.dotLID, date: now.addingTimeInterval(-3600)))
+        let m = MCPServer(paths: f.paths, out: LineWriter { _ in })
+
+        // By sender, across both services: Ada's Contacts number is her WhatsApp number.
+        XCTAssertEqual(texts(try tool(m, "search_messages", [("from", .string("Ada"))])), ["cabin sauna", "three", "one"])
+        XCTAssertEqual(texts(try tool(m, "search_messages", [("from", .string("(415) 555-0101")), ("service", .string("messages"))])), ["three", "one"])
+        XCTAssertEqual(texts(try tool(m, "search_messages", [("from", .string("me"))])), ["two cabin"])
+        XCTAssertEqual(texts(try tool(m, "search_messages", [("from", .string("Dot"))])), ["hello from dot"])
+        // By time, and text within a window.
+        XCTAssertEqual(texts(try tool(m, "search_messages", [("after", .string(AppleTime.iso(now.addingTimeInterval(-2.5 * 86400))!))])),
+                       ["hello from dot", "cabin sauna", "cabin snacks"])
+        XCTAssertEqual(texts(try tool(m, "search_messages", [("query", .string("cabin")), ("before", .string(AppleTime.iso(now.addingTimeInterval(-1.5 * 86400))!))])),
+                       ["cabin snacks", "two cabin"])
+        // Paging.
+        let p2 = try tool(m, "search_messages", [("query", .string("cabin")), ("limit", .int(1)), ("offset", .int(1))])
+        XCTAssertEqual(texts(p2), ["cabin snacks"])
+        XCTAssertEqual(p2["more"]?.bool, true)
+        XCTAssertEqual(try tool(m, "search_messages", [("query", .string("cabin")), ("offset", .int(2))])["more"]?.bool, false)
+        XCTAssertNotNil(try tool(m, "search_messages", [])["error"])
+        XCTAssertNotNil(try tool(m, "search_messages", [("after", .string("last tuesday"))])["error"])
+        XCTAssertEqual(try tool(m, "search_messages", [("from", .string("nobody at all"))])["error"]?.string?.hasPrefix("not_found"), true)
+
+        // The conversation around a message, on both services.
+        let around = try tool(m, "read_chat", [("around", .string(mid.guid)), ("context", .int(1))])
+        XCTAssertEqual(texts(around), ["one", "two cabin", "three"])
+        XCTAssertEqual(around["chat"]?.string, c.adaChat)
+        let waAround = try tool(m, "read_chat", [("around", .string(WhatsAppID.message(dot.stanza)))])
+        XCTAssertEqual(texts(waAround), ["hello from dot"])
+        XCTAssertEqual(waAround["service"]?.string, "WhatsApp")
+
+        // A person by name or number: their Messages chat, else their WhatsApp chat.
+        XCTAssertEqual(try tool(m, "read_chat", [("with", .string("Dot"))])["chat"]?.string, "whatsapp:" + w.dotLID)
+        XCTAssertEqual(try tool(m, "read_chat", [("with", .string("Ada"))])["chat"]?.string, c.adaChat)
+        XCTAssertEqual(try tool(m, "read_chat", [("with", .string("Ada")), ("service", .string("whatsapp"))])["chat"]?.string, "whatsapp:" + w.ada)
+        XCTAssertEqual(try tool(m, "read_chat", [("with", .string("+1 415 555 0177")), ("service", .string("whatsapp"))])["chat"]?.string, "whatsapp:" + w.dotLID)
+
+        // find_contact: Contacts with their WhatsApp chats too, and WhatsApp-only people.
+        let ada = try tool(m, "find_contact", [("query", .string("ada"))])
+        XCTAssertEqual(ada["contacts"]?[0]?["chats"]?.array, [.string(c.adaChat), .string("whatsapp:" + w.ada)])
+        let dotFound = try tool(m, "find_contact", [("query", .string("dot"))])
+        XCTAssertEqual(dotFound["contacts"]?.array?.count, 1)
+        XCTAssertEqual(dotFound["contacts"]?[0]?["chats"]?.array, [.string("whatsapp:" + w.dotLID)])
+        XCTAssertEqual(dotFound["contacts"]?[0]?["handles"]?.array, [.string("+14155550177")])
+
+        // Chats by service.
+        let waChats = try tool(m, "list_chats", [("service", .string("whatsapp"))])["chats"]?.array ?? []
+        XCTAssertFalse(waChats.isEmpty)
+        XCTAssertTrue(waChats.allSatisfy { $0["service"]?.string == "WhatsApp" })
+        XCTAssertTrue((try tool(m, "list_chats", [("service", .string("messages"))])["chats"]?.array ?? []).allSatisfy { $0["service"]?.string != "WhatsApp" })
+
+        // WhatsApp sends go to one existing chat.
+        XCTAssertEqual(try tool(m, "send_message", [("to", .string("Ada, Dot")), ("text", .string("hi")), ("service", .string("whatsapp"))])["error"]?.string?.hasPrefix("bad_request"), true)
+    }
+}
+
 final class WhatsAppServeTests: XCTestCase {
     func request(_ s: Server, _ id: Int64, _ method: String, _ params: JSON) {
         s.handleLine(JSON.object([("jsonrpc", .string("2.0")), ("id", .int(id)), ("method", .string(method)), ("params", params)]).serialized())

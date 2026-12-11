@@ -626,23 +626,28 @@ public final class MessageStore {
         let lim = max(1, min(limit, 500))
         // Text-fallback tapbacks that fold onto a message aren't messages: skip them, and read on
         // until the page is full.
+        // In time order, not ROWID order: Messages in iCloud writes history it syncs down later
+        // with higher ROWIDs than newer messages. Paging is from a message (its date, then ROWID).
         var ids: [Int64] = []
-        var before = beforeRowID
+        var before = try beforeRowID.map { try position(chat: c.rowid, rowid: $0) }
         var exhausted = false
         while ids.count <= lim && !exhausted {
             var params: [SQLValue] = [.int(c.rowid)]
             var cond = ""
-            if let b = before { cond = "AND m.ROWID < ?"; params.append(.int(b)) }
+            if let b = before {
+                cond = "AND (j.message_date < ? OR (j.message_date = ? AND m.ROWID < ?))"
+                params += [.int(b.date), .int(b.date), .int(b.rowid)]
+            }
             let want = lim + 1 - ids.count
             params.append(.int(Int64(want)))
             let rows = try db.query("""
-                SELECT m.ROWID AS rowid, m.text FROM chat_message_join j JOIN message m ON m.ROWID = j.message_id
-                WHERE j.chat_id = ? \(cond) AND \(visibleFilter) ORDER BY m.ROWID DESC LIMIT ?
+                SELECT m.ROWID AS rowid, m.text, j.message_date AS d FROM chat_message_join j JOIN message m ON m.ROWID = j.message_id
+                WHERE j.chat_id = ? \(cond) AND \(visibleFilter) ORDER BY j.message_date DESC, m.ROWID DESC LIMIT ?
                 """, params)
             exhausted = rows.count < want
-            before = rows.last?.int("rowid")
+            guard let last = rows.last, let lr = last.int("rowid") else { break }
+            before = (last.int("d") ?? 0, lr)
             ids += try withoutFolded(rows.compactMap { r in r.int("rowid").map { ($0, c.rowid, r.string("text")) } })
-            if before == nil { break }
         }
         let more = ids.count > lim
         let page = Array(ids.prefix(lim).reversed())
@@ -679,7 +684,7 @@ public final class MessageStore {
                    (SELECT chat_id FROM chat_message_join WHERE message_id = m.ROWID LIMIT 1) AS cid
             FROM message m \(join) LEFT JOIN handle h ON h.ROWID = m.handle_id
             WHERE \(visibleFilter) \(cond)
-            ORDER BY m.ROWID DESC
+            ORDER BY m.date DESC, m.ROWID DESC
             """, params) { r in
             guard let id = r.int("rowid") else { return true }
             if !senders.isEmpty, !senders.contains(Handles.key(r.string("handle") ?? "")) { return true }
@@ -696,14 +701,26 @@ public final class MessageStore {
         return try messages(rowids: hits).map { m in (m, m["sent"]?.string.flatMap(AppleTime.parseISO) ?? .distantPast) }
     }
 
+    /// A message's place in its chat's time order: its date there, then its ROWID. A ROWID the
+    /// chat doesn't hold (gone since) keeps its message's own date, else sorts as the newest.
+    func position(chat: Int64, rowid: Int64) throws -> (date: Int64, rowid: Int64) {
+        if let d = try db.scalarInt("SELECT message_date FROM chat_message_join WHERE chat_id = ? AND message_id = ?", [.int(chat), .int(rowid)]) {
+            return (d, rowid)
+        }
+        if let d = try db.scalarInt("SELECT date FROM message WHERE ROWID = ?", [.int(rowid)]) { return (d, rowid) }
+        return (Int64.max, rowid)
+    }
+
     /// The messages just after one in its chat, oldest first.
     public func messagesAfter(chat: String, afterRowID: Int64, limit: Int) throws -> [JSON] {
         guard let c = try chatRow(guid: chat) else { throw BanterError.notFound("no chat \(chat)") }
         let lim = max(1, min(limit, 200))
+        let a = try position(chat: c.rowid, rowid: afterRowID)
         let rows = try db.query("""
             SELECT m.ROWID AS rowid, m.text FROM chat_message_join j JOIN message m ON m.ROWID = j.message_id
-            WHERE j.chat_id = ? AND m.ROWID > ? AND \(visibleFilter) ORDER BY m.ROWID ASC LIMIT ?
-            """, [.int(c.rowid), .int(afterRowID), .int(Int64(lim * 2))])
+            WHERE j.chat_id = ? AND (j.message_date > ? OR (j.message_date = ? AND m.ROWID > ?)) AND \(visibleFilter)
+            ORDER BY j.message_date ASC, m.ROWID ASC LIMIT ?
+            """, [.int(c.rowid), .int(a.date), .int(a.date), .int(a.rowid), .int(Int64(lim * 2))])
         let ids = try withoutFolded(rows.compactMap { r in r.int("rowid").map { ($0, c.rowid, r.string("text")) } })
         return try messages(rowids: Array(ids.prefix(lim)))
     }

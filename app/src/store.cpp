@@ -56,8 +56,16 @@ Store::Store(const QString &path, QObject *parent)
         && exec("CREATE TABLE IF NOT EXISTS messages (guid TEXT PRIMARY KEY, chat TEXT NOT NULL, rowid_mac INTEGER, "
                 "sent TEXT, json TEXT NOT NULL, search TEXT)")
         && exec("CREATE INDEX IF NOT EXISTS messages_chat ON messages (chat, rowid_mac)")
+        && exec("CREATE INDEX IF NOT EXISTS messages_chat_sent ON messages (chat, sent, rowid_mac)")
         && exec("CREATE TABLE IF NOT EXISTS outbox (client_id TEXT PRIMARY KEY, seq INTEGER, chat TEXT, method TEXT, "
                 "params TEXT, state TEXT, error TEXT, created TEXT)");
+    // Threads were mirrored a page at a time in ROWID order, which skips recent messages in
+    // chats whose history Messages in iCloud synced down later. Mirrored in time order now:
+    // the old copy goes once, and each chat fills in again as it opens.
+    if (m_open && meta("message_order") != "time") {
+        exec("DELETE FROM messages");
+        setMeta("message_order", "time");
+    }
 }
 
 Store::~Store() {
@@ -211,12 +219,12 @@ bool Store::upsertMessage(const QJsonObject &incoming) {
     return isNew;
 }
 
-int Store::dropMissing(const QString &chat, qint64 low, qint64 high, const QSet<QString> &keep) {
-    if (low <= 0 || high < low)
+int Store::dropMissing(const QString &chat, const QString &low, const QString &high, const QSet<QString> &keep) {
+    if (high.isEmpty() || high < low)
         return 0;
     QSqlDatabase db = QSqlDatabase::database(m_name);
     QSqlQuery query(db);
-    query.prepare("SELECT guid FROM messages WHERE chat = ? AND rowid_mac BETWEEN ? AND ?");
+    query.prepare("SELECT guid FROM messages WHERE chat = ? AND rowid_mac > 0 AND IFNULL(sent, '') BETWEEN ? AND ?");
     query.addBindValue(chat);
     query.addBindValue(low);
     query.addBindValue(high);
@@ -245,12 +253,20 @@ QJsonObject Store::message(const QString &guid) const {
 
 QList<QJsonObject> Store::messages(const QString &chat, int limit, qint64 beforeRowid) const {
     QSqlQuery query(QSqlDatabase::database(m_name));
-    query.prepare(beforeRowid < 0
-                      ? "SELECT json FROM messages WHERE chat = ? ORDER BY rowid_mac DESC LIMIT ?"
-                      : "SELECT json FROM messages WHERE chat = ? AND rowid_mac < ? ORDER BY rowid_mac DESC LIMIT ?");
-    query.addBindValue(chat);
-    if (beforeRowid >= 0)
+    // Time order (then the Mac's ROWID), as banterd pages: ROWIDs aren't in time order.
+    if (beforeRowid < 0) {
+        query.prepare("SELECT json FROM messages WHERE chat = ? ORDER BY IFNULL(sent, '') DESC, rowid_mac DESC LIMIT ?");
+        query.addBindValue(chat);
+    } else {
+        // Before that message: its sent time, or past every one when it's gone.
+        query.prepare("SELECT json FROM messages, (SELECT IFNULL((SELECT IFNULL(sent, '') FROM messages WHERE chat = ? AND rowid_mac = ?), '~') AS s) b "
+                      "WHERE chat = ? AND (IFNULL(sent, '') < b.s OR (IFNULL(sent, '') = b.s AND rowid_mac < ?)) "
+                      "ORDER BY IFNULL(sent, '') DESC, rowid_mac DESC LIMIT ?");
+        query.addBindValue(chat);
         query.addBindValue(beforeRowid);
+        query.addBindValue(chat);
+        query.addBindValue(beforeRowid);
+    }
     query.addBindValue(limit);
     QList<QJsonObject> result;
     if (query.exec())

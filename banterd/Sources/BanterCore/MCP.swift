@@ -55,7 +55,7 @@ public final class MCPServer {
                                          ("with", prop("string", "Phone number, email or contact name, instead of chat")),
                                          ("service", prop("string", "With with: messages or whatsapp, for that person's chat on that service")),
                                          ("limit", prop("integer", "How many messages (default 30, max 200)")),
-                                         ("before_rowid", prop("integer", "Page back: only messages older than this rowid")),
+                                         ("before_rowid", prop("integer", "Page back: only messages older than the message with this rowid (the first one you have)")),
                                          ("around", prop("string", "A message guid (from search_messages or read_chat): that message with the ones before and after it, in its chat")),
                                          ("context", prop("integer", "With around: how many messages on each side (default 10, max 100)"))]))]),
         .object([("name", .string("search_messages")),
@@ -288,7 +288,9 @@ public final class MCPServer {
                 if wa, whatsApp == nil { throw BanterError.notFound("this Mac has no WhatsApp store") }
                 guard let m = try (wa ? whatsApp!.message(guid: around) : s.message(guid: around)),
                       let chat = m["chat"]?.string, let rowid = m["rowid"]?.int else { throw BanterError.notFound("no message \(around)") }
-                let before = try wa ? whatsApp!.messagesPage(chat: chat, beforeRowID: rowid + 1, limit: n + 1).0 : s.messagesPage(chat: chat, beforeRowID: rowid + 1, limit: n + 1).0
+                var before: [JSON] = []
+                if n > 0 { before = try wa ? whatsApp!.messagesPage(chat: chat, beforeRowID: rowid, limit: n).0 : s.messagesPage(chat: chat, beforeRowID: rowid, limit: n).0 }
+                before.append(m)
                 var after: [JSON] = []
                 if n > 0 { after = try wa ? whatsApp!.messagesAfter(chat: chat, afterRowID: rowid, limit: n) : s.messagesAfter(chat: chat, afterRowID: rowid, limit: n) }
                 let c = try wa ? whatsApp!.chat(id: chat) : s.chat(guid: chat)

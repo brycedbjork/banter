@@ -348,24 +348,24 @@ void Backend::loadPage(const QString &chat, qint64 beforeRowid) {
                               // The page is the Mac's word on its range: rows mirrored there
                               // that it no longer sends (a tapback mirrored by an older
                               // banterd, say) go.
+                              // Pages go by time, so the range is the page's first and last
+                              // sent times (only up to its newest: a live message may land past
+                              // it while the page is on its way).
                               QSet<QString> keep;
-                              qint64 low = 0, high = 0;
+                              QString low, high;
                               for (const auto &value : object.value("messages").toArray()) {
                                   const QJsonObject message = value.toObject();
                                   m_store->upsertMessage(message);
                                   keep.insert(message.value("guid").toString());
-                                  const qint64 rowid = message.value("rowid").toInteger();
-                                  if (rowid > 0) {
-                                      low = low ? qMin(low, rowid) : rowid;
-                                      high = qMax(high, rowid);
+                                  const QString sent = message.value("sent").toString();
+                                  if (!sent.isEmpty()) {
+                                      low = low.isEmpty() ? sent : qMin(low, sent);
+                                      high = qMax(high, sent);
                                   }
                               }
-                              // Only up to the page's newest row: a live message may land
-                              // past it while the page is on its way.
-                              if (beforeRowid > 0)
-                                  high = qMax(high, beforeRowid - 1);
+                              Q_UNUSED(beforeRowid)
                               if (!object.value("more").toBool())
-                                  low = 1; // nothing older on the Mac
+                                  low = QString(); // nothing older on the Mac
                               m_store->dropMissing(chat, low, high, keep);
                               m_moreBefore[chat] = object.value("more").toBool();
                               emit threadChanged();

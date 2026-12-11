@@ -563,6 +563,7 @@ public final class MessageStore {
         let pins = pinned()
         let isPinned = pins.contains(c.guid) || c.identifier.map(pins.contains) == true || c.groupID.map(pins.contains) == true
         let lastRead = (c.lastRead ?? 0) > 0 ? AppleTime.iso(chatDB: c.lastRead) : nil
+        let reaction = try lastReaction(chat: c)
         return .object([
             ("chat", .string(c.guid)),
             ("service", .string(try service(of: c))),
@@ -571,10 +572,24 @@ public final class MessageStore {
             ("participants", .array(people)),
             ("photo", photo),
             ("last_message", lastMessage),
+            ("last_reaction", reaction ?? .null),
+            ("last_activity", .str(Reactions.lastActivity(lastMessage, reaction))),
             ("unread", .int(unread)),
             ("last_read", .str(lastRead)),
             ("pinned", .bool(isPinned)),
         ])
+    }
+
+    /// The chat's newest tapback, if it still stands (not taken back or replaced since).
+    func lastReaction(chat c: ChatRow) throws -> JSON? {
+        guard let r = try db.query("""
+            SELECT m.associated_message_guid AS amg, m.date AS date FROM chat_message_join j JOIN message m ON m.ROWID = j.message_id
+            WHERE j.chat_id = ? AND IFNULL(\(mcol("associated_message_type")), 0) BETWEEN 2000 AND 2007
+            ORDER BY j.message_date DESC, m.ROWID DESC LIMIT 1
+            """, [.int(c.rowid)]).first, let amg = r.string("amg"), let at = AppleTime.iso(chatDB: r.int("date")),
+              let m = try message(guid: Reactions.parseTarget(amg).guid),
+              let x = m["reactions"]?.array?.last(where: { $0["at"]?.string == at }) else { return nil }
+        return Reactions.lastReaction(x, on: m)
     }
 
     /// The service the chat is on now. chat.service_name keeps whatever the chat started on (a chat

@@ -245,10 +245,12 @@ private:
     void fetchChunk(const QString &guid, const QString &variant, qint64 offset) const;
 
     void notifyIncoming(const QJsonObject &message);
+    void notifyReaction(const QJsonObject &message, const QJsonObject &reaction);
     void onNotificationAction(const QString &chat, const QString &guid, const QString &key);
     void setNotice(const QString &notice);
     QString nameOf(const QJsonObject &person) const;
     QString previewOf(const QJsonObject &message, const QJsonObject &chat, bool withSender) const;
+    QString reactionPreview(const QJsonObject &reaction, const QJsonObject &target, const QJsonObject &chat, bool withSender) const;
 
     Config m_config;
     Store *m_store;

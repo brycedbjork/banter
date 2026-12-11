@@ -552,6 +552,60 @@ final class FakeWhatsApp: WhatsAppDriver {
     }
 }
 
+final class LastReactionTests: XCTestCase {
+    /// A reaction puts its chat on top, as in Messages and WhatsApp: the chat carries its newest
+    /// reaction and the later of that and its last message as last_activity.
+    func testAReactionIsTheChatsLastActivity() throws {
+        let f = try Fixture()
+        let c = try f.standardCast()
+        let wa = try WAFixture(f)
+        let w = try wa.cast()
+        let now = Date()
+        func ago(_ s: Double) -> Int64 { AppleTime.chatDBValue(from: now.addingTimeInterval(-s)) }
+        let mine = try f.message(c.adaChat, .init(text: "dinner at 8?", fromMe: true, date: ago(3 * 3600)))
+        try f.message(c.benChat, .init(text: "see you there", sender: c.ben, date: ago(3600)))
+        try f.message(c.adaChat, .init(sender: c.ada, date: ago(600), assocGUID: "p:0/\(mine.guid)", assocType: 2000))
+        // WhatsApp: a message from two days ago that Dot reacted to a minute ago.
+        let old = try wa.message(w.dotSession, .init(text: "the cabin photos", fromMe: true, date: now.addingTimeInterval(-2 * 86400)))
+        let reactedAt = UInt64((now.timeIntervalSince1970 - 60) * 1000)
+        try wa.setReceipt(old.pk, PB.reactions([(w.dotLID, "😂", reactedAt)]))
+        try wa.message(w.groupSession, .init(text: "flights booked", member: w.adaMember, fromJID: w.group, date: now.addingTimeInterval(-1800)))
+
+        let store = try f.store()
+        let ada = try XCTUnwrap(try store.chat(guid: c.adaChat))
+        XCTAssertEqual(ada["last_reaction"]?["kind"]?.string, "love")
+        XCTAssertEqual(ada["last_reaction"]?["from_me"]?.bool, false)
+        XCTAssertEqual(ada["last_reaction"]?["message"]?["guid"]?.string, mine.guid)
+        XCTAssertEqual(ada["last_reaction"]?["message"]?["text"]?.string, "dinner at 8?")
+        XCTAssertEqual(ada["last_activity"]?.string, ada["last_reaction"]?["at"]?.string)
+        XCTAssertGreaterThan(ada["last_activity"]?.string ?? "", ada["last_message"]?["sent"]?.string ?? "")
+        let ben = try XCTUnwrap(try store.chat(guid: c.benChat))
+        XCTAssertTrue(ben["last_reaction"]?.isNull ?? false)
+        XCTAssertEqual(ben["last_activity"]?.string, ben["last_message"]?["sent"]?.string)
+
+        let s = try wa.store(f)
+        let dot = try XCTUnwrap(try s.chat(id: "whatsapp:" + w.dotLID))
+        XCTAssertEqual(dot["last_reaction"]?["emoji"]?.string, "😂")
+        XCTAssertEqual(dot["last_reaction"]?["message"]?["text"]?.string, "the cabin photos")
+        XCTAssertEqual(dot["last_reaction"]?["message"]?["from_me"]?.bool, true)
+        XCTAssertEqual(dot["last_activity"]?.string, dot["last_reaction"]?["at"]?.string)
+
+        // The list: Dot's reaction (a minute ago) first, then Ada's (ten minutes), then the
+        // WhatsApp group's message (half an hour), then Ben's (an hour).
+        let out = Captured()
+        let server = Server(paths: f.paths, out: out.writer)
+        for (id, method, params) in [(Int64(1), "hello", JSON.object([("protocol", .int(1))])), (2, "chats.list", .object([("limit", .int(10))]))] {
+            server.handleLine(JSON.object([("jsonrpc", .string("2.0")), ("id", .int(id)), ("method", .string(method)), ("params", params)]).serialized())
+        }
+        let chats = try XCTUnwrap(out.response(2)?["result"]?["chats"]?.array).compactMap { $0["chat"]?.string }
+        XCTAssertEqual(Array(chats.prefix(4)), ["whatsapp:" + w.dotLID, c.adaChat, "whatsapp:" + w.group, c.benChat])
+
+        // Taken back: no last reaction.
+        try f.message(c.adaChat, .init(sender: c.ada, date: ago(300), assocGUID: "p:0/\(mine.guid)", assocType: 3000))
+        XCTAssertTrue(try f.store().chat(guid: c.adaChat)?["last_reaction"]?.isNull ?? false)
+    }
+}
+
 final class WhatsAppMCPTests: XCTestCase {
     func tool(_ m: MCPServer, _ name: String, _ args: [(String, JSON)]) throws -> JSON {
         let line = JSON.object([("jsonrpc", .string("2.0")), ("id", .int(9)), ("method", .string("tools/call")),

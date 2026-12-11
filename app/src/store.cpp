@@ -110,7 +110,10 @@ void Store::upsertChat(const QJsonObject &incoming) {
     const QString guid = chat.value("chat").toString();
     if (guid.isEmpty())
         return;
+    // What orders the list: the later of the last message and the last reaction,
+    // as Messages and WhatsApp order theirs.
     QString activity = chat.value("last_message").toObject().value("sent").toString();
+    activity = qMax(activity, chat.value("last_activity").toString());
     QSqlQuery query(QSqlDatabase::database(m_name));
     query.prepare("INSERT INTO chats (guid, json, activity) VALUES (?, ?, ?) "
                   "ON CONFLICT(guid) DO UPDATE SET json = excluded.json, activity = excluded.activity");

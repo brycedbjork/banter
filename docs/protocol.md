@@ -50,6 +50,10 @@ Times are ISO 8601 UTC strings (`2026-12-04T22:16:03.120Z`). chat.db stores nano
   "participants": [{ "handle": "maya.okafor@icloud.com", "contact_id": "ABC…", "name": "Maya Okafor", "photo_hash": "9f2c…" }],
   "photo": { "kind": "group" | "contact" | "none", "hash": "…" },
   "last_message": Message,          // newest non-reaction message, for the list preview
+  "last_reaction": Reaction & { "message": { "guid", "from_me", "text", "mime" } } | null,
+                                    // the chat's newest reaction still standing, and the message it's on
+  "last_activity": "2026-12-04T22:16:03.120Z", // the later of last_message.sent and last_reaction.at:
+                                    // the chat list's order, as in Messages and WhatsApp
   "unread": 0,
   "last_read": "2026-12-04T22:16:03Z",
   "pinned": false

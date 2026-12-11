@@ -1531,6 +1531,39 @@ private slots:
         QTRY_COMPARE(backend.chatModel()->get(backend.chatModel()->indexOf(Tahoe)).value("unread").toInt(), 4);
     }
 
+    // Someone reacting to one of mine puts the chat on top, shows the reaction as
+    // its preview, and notifies, as Messages and WhatsApp do.
+    void aReactionPutsTheChatOnTopAndNotifies() {
+        FakeMac mac;
+        Backend backend(mac.config());
+        backend.notifier()->setEnabled(false);
+        backend.start();
+        QVERIFY(waitLive(backend));
+        RowsModel *chats = backend.chatModel();
+        // Priya's chat: low in the list, its last message mine.
+        const QString chat = "iMessage;-;priya";
+        const QString text = "sent the deck, the pricing slide is still rough";
+        // Something newer elsewhere, so Priya's chat isn't on top before her reaction.
+        mac.inject({{"cmd", "incoming"}, {"chat", Tahoe}, {"text", "leaving in 10"}, {"sender", "jonah"}});
+        QTRY_COMPARE_WITH_TIMEOUT(chats->indexOf(Tahoe), 0, 10000);
+        const int before = chats->indexOf(chat);
+        QVERIFY(before > 0);
+        const bool group = chats->get(before).value("isGroup").toBool();
+        const int unread = chats->get(before).value("unread").toInt();
+
+        mac.inject({{"cmd", "reaction"}, {"chat", chat}, {"sender", "priya"}, {"kind", "love"}});
+        QTRY_COMPARE_WITH_TIMEOUT(chats->indexOf(chat), 0, 10000);
+        const QString loved = QString("Loved “%1”").arg(text.simplified().length() > 60 ? text.simplified().left(59) + "…" : text.simplified());
+        QVERIFY(!group);
+        QCOMPARE(chats->get(0).value("preview").toString(), loved);
+        const Notifier::Note note = backend.notifier()->last();
+        QCOMPARE(note.chat, chat);
+        QCOMPARE(note.body, loved);
+        QCOMPARE(note.summary, QString("Priya Raman"));
+        // Unread counts messages, not reactions.
+        QCOMPARE(chats->get(0).value("unread").toInt(), unread);
+    }
+
     void searchFindsPeopleAndMessages() {
         FakeMac mac;
         Backend backend(mac.config());

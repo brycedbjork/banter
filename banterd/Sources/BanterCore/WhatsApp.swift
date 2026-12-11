@@ -653,7 +653,9 @@ public final class WhatsAppStore {
         let rows = try db.query(sessionSelect + " WHERE \(sessionFilter) AND s.ZLASTMESSAGEDATE IS NOT NULL \(cond) ORDER BY s.ZLASTMESSAGEDATE DESC LIMIT ?", params)
         let list = try rows.prefix(lim).map { r -> (JSON, Date) in
             let s = sessionRow(r)
-            return (try chatJSON(s), s.last ?? .distantPast)
+            let c = try chatJSON(s)
+            let activity = c["last_activity"]?.string.flatMap(AppleTime.parseISO)
+            return (c, max(s.last ?? .distantPast, activity ?? .distantPast))
         }
         return (list, rows.count > lim)
     }
@@ -722,6 +724,7 @@ public final class WhatsAppStore {
         let last = try db.query("SELECT m.Z_PK AS pk FROM ZWAMESSAGE m WHERE m.ZCHATSESSION = ? AND \(Self.visibleSQL) ORDER BY m.ZSORT DESC LIMIT 1", [.int(s.pk)])
             .first?.int("pk")
         let lastMessage = try last.flatMap { try messages(pks: [$0]).first } ?? .null
+        let reaction = try lastReaction(session: s.pk)
         return .object([
             ("chat", .string(WhatsAppID.chat(s.jid))),
             ("service", .string("WhatsApp")),
@@ -730,10 +733,29 @@ public final class WhatsAppStore {
             ("participants", .array(participants)),
             ("photo", photo),
             ("last_message", lastMessage),
+            ("last_reaction", reaction ?? .null),
+            ("last_activity", .str(Reactions.lastActivity(lastMessage, reaction))),
             ("unread", .int(s.unread < 0 ? 1 : s.unread)), // -1: marked unread
             ("last_read", .null),
             ("pinned", .bool(false)),
         ])
+    }
+
+    /// The newest reaction on the chat's recent messages. WhatsApp keeps reactions in each
+    /// message's receipt info, and doesn't always move the chat's date for them.
+    func lastReaction(session: Int64) throws -> JSON? {
+        var best: (pk: Int64, reaction: JSON, at: String)?
+        for r in try db.query("""
+            SELECT m.Z_PK AS pk, inf.ZRECEIPTINFO AS receipt FROM ZWAMESSAGE m JOIN ZWAMESSAGEINFO inf ON inf.Z_PK = m.ZMESSAGEINFO
+            WHERE m.ZCHATSESSION = ? AND inf.ZRECEIPTINFO IS NOT NULL AND \(Self.visibleSQL) ORDER BY m.ZSORT DESC LIMIT 40
+            """, [.int(session)]) {
+            guard let pk = r.int("pk") else { continue }
+            for x in reactions(r.data("receipt")) {
+                if let at = x["at"]?.string, at > (best?.at ?? "") { best = (pk, x, at) }
+            }
+        }
+        guard let best, let m = try messages(pks: [best.pk]).first else { return nil }
+        return Reactions.lastReaction(best.reaction, on: m)
     }
 
     // MARK: pages and search

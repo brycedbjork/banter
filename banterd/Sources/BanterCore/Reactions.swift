@@ -10,6 +10,26 @@ public enum Reactions {
         (2000...2007).contains(type) || (3000...3007).contains(type)
     }
 
+    /// A chat's newest reaction as chat JSON carries it: the reaction (kind, emoji, from_me,
+    /// sender, at) and the message it's on, briefly (guid, from_me, its text or what it holds).
+    public static func lastReaction(_ reaction: JSON, on m: JSON) -> JSON {
+        let parts = m["parts"]?.array ?? []
+        let text = parts.compactMap { $0["text"]?.string }.joined(separator: " ")
+        let mime = parts.compactMap { $0["attachment"]?["mime"]?.string }.first
+        return reaction.setting("message", .object([
+            ("guid", m["guid"] ?? .null), ("from_me", m["from_me"] ?? .bool(false)),
+            ("text", text.isEmpty ? .null : .string(String(text.prefix(200)))), ("mime", .str(mime)),
+        ]))
+    }
+
+    /// The later of a chat's last message and its last reaction: what puts it at the top.
+    public static func lastActivity(_ lastMessage: JSON, _ lastReaction: JSON?) -> String? {
+        let sent = lastMessage["sent"]?.string
+        guard let at = lastReaction?["at"]?.string else { return sent }
+        guard let sent else { return at }
+        return max(sent, at)
+    }
+
     public static let sqlNotReaction = "NOT (IFNULL(m.associated_message_type, 0) BETWEEN 2000 AND 2007 OR IFNULL(m.associated_message_type, 0) BETWEEN 3000 AND 3007)"
 
     /// "p:1/GUID" → (1, GUID); "bp:GUID" → (0, GUID); a bare GUID → (0, GUID).

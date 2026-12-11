@@ -384,6 +384,7 @@ void Backend::onNotification(const QString &method, const QJsonObject &params) {
     if (method == "message.added" || method == "message.changed") {
         const QJsonObject message = params.value("message").toObject();
         const QString chatGuid = message.value("chat").toString(params.value("chat").toString());
+        const QJsonObject before = method == "message.changed" ? m_store->message(message.value("guid").toString()) : QJsonObject();
         const bool isNew = m_store->upsertMessage(message);
         const bool fromMe = message.value("from_me").toBool();
         QJsonObject chat = m_store->chat(chatGuid);
@@ -416,6 +417,26 @@ void Backend::onNotification(const QString &method, const QJsonObject &params) {
                 emit messageArrived(chatGuid, message.value("guid").toString());
                 if (chatGuid == m_currentChat && m_windowActive && capability(capabilityKey("chat.markRead", chatGuid)) == "ok")
                     markRead(chatGuid);
+            }
+        }
+        // Someone reacting to one of mine: a notification, as Messages and WhatsApp send.
+        if (method == "message.changed" && message.value("from_me").toBool() && !m_subscribing) {
+            const auto key = [](const QJsonObject &r) {
+                return QStringList{r.value("sender").toObject().value("handle").toString(), r.value("kind").toString(),
+                                   r.value("emoji").toString(), r.value("at").toString()}.join('|');
+            };
+            QSet<QString> had;
+            for (const auto &value : before.value("reactions").toArray())
+                had.insert(key(value.toObject()));
+            const QDateTime recent = QDateTime::currentDateTimeUtc().addSecs(-600);
+            for (const auto &value : message.value("reactions").toArray()) {
+                const QJsonObject r = value.toObject();
+                if (r.value("from_me").toBool() || had.contains(key(r)))
+                    continue;
+                const QDateTime at = QDateTime::fromString(r.value("at").toString(), Qt::ISODateWithMs);
+                if (at.isValid() && at < recent)
+                    continue;
+                notifyReaction(message, r);
             }
         }
         applyCursor(params);
@@ -552,6 +573,40 @@ QString Backend::previewOf(const QJsonObject &message, const QJsonObject &chat, 
     return text;
 }
 
+// "Loved “dinner at 8?”", "Ada reacted 🎉 to a photo", "You liked “…”": what Messages
+// shows for a reaction in the list and in its notification.
+QString Backend::reactionPreview(const QJsonObject &reaction, const QJsonObject &target, const QJsonObject &chat,
+                                 bool withSender) const {
+    QString what;
+    const QString text = target.value("text").toString().simplified();
+    const QString mime = target.value("mime").toString();
+    if (!text.isEmpty())
+        what = QString("“%1”").arg(text.length() > 60 ? text.left(59) + "…" : text);
+    else if (mime.startsWith("image/"))
+        what = tr("a photo");
+    else if (mime.startsWith("video/"))
+        what = tr("a video");
+    else if (!mime.isEmpty())
+        what = tr("an attachment");
+    else
+        what = tr("a message");
+    const QString kind = reaction.value("kind").toString();
+    QString line;
+    if (kind == "love") line = tr("Loved %1").arg(what);
+    else if (kind == "like") line = tr("Liked %1").arg(what);
+    else if (kind == "dislike") line = tr("Disliked %1").arg(what);
+    else if (kind == "laugh") line = tr("Laughed at %1").arg(what);
+    else if (kind == "emphasize") line = tr("Emphasized %1").arg(what);
+    else if (kind == "question") line = tr("Questioned %1").arg(what);
+    else if (kind == "sticker") line = tr("Reacted with a sticker to %1").arg(what);
+    else line = tr("Reacted %1 to %2").arg(reaction.value("emoji").toString(), what);
+    if (reaction.value("from_me").toBool())
+        return tr("You: %1").arg(line);
+    if (withSender && chat.value("is_group").toBool())
+        return QString("%1: %2").arg(firstName(nameOf(reaction.value("sender").toObject())), line);
+    return line;
+}
+
 QString Backend::photoFor(const QString &contactId, const QString &chat, const QString &hash) const {
     if (hash.isEmpty())
         return {};
@@ -568,6 +623,9 @@ QVariantMap Backend::chatRow(const QJsonObject &chat) const {
     const bool isGroup = chat.value("is_group").toBool();
     const QJsonObject last = chat.value("last_message").toObject();
     const bool typing = m_typing.contains(guid);
+    // A reaction newer than the last message is what the list shows, as Messages does.
+    const QJsonObject reaction = chat.value("last_reaction").toObject();
+    const bool reactedLast = !reaction.isEmpty() && reaction.value("at").toString() > last.value("sent").toString();
     QVariantMap row{{"key", guid},
                     {"guid", guid},
                     {"name", name},
@@ -578,8 +636,9 @@ QVariantMap Backend::chatRow(const QJsonObject &chat) const {
                     {"typing", typing},
                     {"preview", typing ? (isGroup && m_typingNames.contains(guid) ? tr("%1 is typing…").arg(firstName(m_typingNames.value(guid)))
                                                                                      : tr("typing…"))
-                                       : previewOf(last, chat, true)},
-                    {"time", formatListTime(last.value("sent").toString())},
+                                       : reactedLast ? reactionPreview(reaction, reaction.value("message").toObject(), chat, true)
+                                                     : previewOf(last, chat, true)},
+                    {"time", formatListTime(reactedLast ? reaction.value("at").toString() : last.value("sent").toString())},
                     {"pinned", chat.value("pinned").toBool() || chat.value("local_pinned").toBool()}};
 
     // Square photos: the contact's, the group's, or two members' for a group
@@ -2261,6 +2320,35 @@ void Backend::notifyIncoming(const QJsonObject &incoming) {
         note.actions << "like" << "👍";
     if (!refuses(capabilityKey("chat.markRead", chatGuid)))
         note.actions << "read" << tr("Mark read");
+    m_notifier->show(note);
+}
+
+void Backend::notifyReaction(const QJsonObject &message, const QJsonObject &reaction) {
+    const QString chatGuid = message.value("chat").toString();
+    if (m_windowActive && chatGuid == m_currentChat)
+        return;
+    const QJsonObject chat = m_store->chat(chatGuid);
+    const QJsonObject sender = reaction.value("sender").toObject();
+    QJsonObject target{{"guid", message.value("guid")}, {"from_me", true}};
+    QStringList texts;
+    for (const auto &value : message.value("parts").toArray()) {
+        const QJsonObject part = value.toObject();
+        if (part.value("kind").toString() == "text")
+            texts << part.value("text").toString();
+        else if (!target.contains("mime"))
+            target["mime"] = part.value("attachment").toObject().value("mime");
+    }
+    target["text"] = texts.join(' ');
+    Notifier::Note note;
+    note.chat = chatGuid;
+    note.guid = message.value("guid").toString();
+    note.summary = chat.value("is_group").toBool()
+        ? tr("%1 · %2").arg(nameOf(sender), chat.value("name").toString())
+        : nameOf(sender);
+    note.body = reactionPreview(reaction, target, chat, false);
+    note.image = m_cache->photo(m_photoAliases.value(sender.value("photo_hash").toString(),
+                                                     sender.value("photo_hash").toString()));
+    note.actions = QStringList{"default", tr("Open"), "reply", tr("Reply")};
     m_notifier->show(note);
 }
 

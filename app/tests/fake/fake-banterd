@@ -17,6 +17,8 @@ in DIR/inject/ are applied live:
     {"cmd": "incoming", "chat": "...", "text": "...", "sender": "jonah"}
     {"cmd": "capabilities", "capabilities": {...}}
     {"cmd": "typing", "chat": "...", "active": true, "who": "..."}
+    {"cmd": "reaction", "chat": "...", "sender": "jonah", "kind": "love", "emoji": null, "guid": "..."}
+        (guid defaults to the chat's newest message of mine)
     {"cmd": "exit"}
 """
 
@@ -193,6 +195,21 @@ class Fake:
         msgs = [m for m in self.s["messages"].values() if m["chat"] == guid and m["kind"] != "group_event"]
         msgs.sort(key=lambda m: m["rowid"])
         c["last_message"] = msgs[-1] if msgs else None
+        # The newest reaction, and the later of it and the last message, as banterd sends them.
+        best = None
+        for m in msgs:
+            for r in m["reactions"]:
+                if r.get("at") and (best is None or r["at"] > best[0]["at"]):
+                    best = (r, m)
+        if best:
+            r, m = best
+            texts = [x.get("text") for x in m["parts"] if x.get("kind") == "text" and x.get("text")]
+            c["last_reaction"] = {**r, "message": {"guid": m["guid"], "from_me": m["from_me"],
+                                                   "text": " ".join(texts) or None, "mime": None}}
+        else:
+            c["last_reaction"] = None
+        sent = c["last_message"]["sent"] if c["last_message"] else None
+        c["last_activity"] = max(x for x in [sent, best[0]["at"] if best else None] if x) if (sent or best) else None
         return c
 
     def new_message(self, chat, from_me, text=None, sender=None, parts=None, **extra):
@@ -241,7 +258,7 @@ class Fake:
             return {"cursor": str(self.s["seq"]), "replayed": replayed}
         if method == "chats.list":
             chats = [self.chat_object(g) for g in self.s["chats"]]
-            chats.sort(key=lambda c: c["last_message"]["sent"] if c["last_message"] else "", reverse=True)
+            chats.sort(key=lambda c: c["last_activity"] or "", reverse=True)
             before = params.get("before")
             if before:
                 chats = [c for c in chats if c["last_message"] and c["last_message"]["sent"] < before]
@@ -513,6 +530,16 @@ class Fake:
         if kind == "incoming":
             m = self.new_message(cmd["chat"], False, cmd["text"], cmd.get("sender") or sender_for(self.s, cmd["chat"]))
             self.added(m)
+        elif kind == "reaction":
+            chat = cmd["chat"]
+            target = self.s["messages"].get(cmd.get("guid") or "") or max(
+                (m for m in self.s["messages"].values() if m["chat"] == chat and m["from_me"]), key=lambda m: m["rowid"])
+            who = person(cmd.get("sender") or sender_for(self.s, chat))
+            target["reactions"] = [x for x in target["reactions"] if x["from_me"] or x["sender"] != who] + [
+                {"kind": cmd.get("kind", "love"), "emoji": cmd.get("emoji"), "part": 0, "from_me": False,
+                 "sender": who, "at": self.now()}]
+            self.event("message.changed", {"chat": chat, "guid": target["guid"], "what": "reactions", "message": target})
+            self.event("chat.changed", {"chat": self.chat_object(chat)})
         elif kind == "capabilities":
             self.s["caps"] = {**self.s["caps"], **cmd["capabilities"]}
             self.save()

@@ -608,18 +608,22 @@ private slots:
     void dropMissingKeepsWhatThePageSent() {
         QTemporaryDir dir;
         Store store(dir.path() + "/banter.db");
+        const auto at = [](int i) { return QString("2026-12-01T10:00:0%1.000Z").arg(i); };
         for (int i = 1; i <= 5; ++i)
-            store.upsertMessage({{"guid", QString("m%1").arg(i)}, {"chat", "c"}, {"rowid", i}, {"sent", "2026-12-01T10:00:00Z"}});
-        store.upsertMessage({{"guid", "other"}, {"chat", "d"}, {"rowid", 3}, {"sent", "2026-12-01T10:00:00Z"}});
-        store.upsertMessage({{"guid", "pending"}, {"chat", "c"}, {"rowid", 0}, {"sent", "2026-12-01T10:00:00Z"}});
-        // A page that covered rows 2..4 and left out 3 (a tapback an older banterd mirrored).
-        QCOMPARE(store.dropMissing("c", 2, 4, {"m2", "m4"}), 1);
+            store.upsertMessage({{"guid", QString("m%1").arg(i)}, {"chat", "c"}, {"rowid", 10 - i}, {"sent", at(i)}});
+        store.upsertMessage({{"guid", "other"}, {"chat", "d"}, {"rowid", 3}, {"sent", at(3)}});
+        store.upsertMessage({{"guid", "pending"}, {"chat", "c"}, {"rowid", 0}, {"sent", at(3)}});
+        // A page that covered 2..4 in time and left out 3 (a tapback an older banterd mirrored).
+        QCOMPARE(store.dropMissing("c", at(2), at(4), {"m2", "m4"}), 1);
         QVERIFY(store.message("m3").isEmpty());
         QVERIFY(!store.message("m1").isEmpty());
         QVERIFY(!store.message("m5").isEmpty());
         QVERIFY(!store.message("other").isEmpty());
-        QVERIFY(!store.message("pending").isEmpty());
-        QCOMPARE(store.dropMissing("c", 0, 4, {}), 0); // never without a real range
+        QVERIFY(!store.message("pending").isEmpty()); // not on the Mac yet
+        QCOMPARE(store.dropMissing("c", QString(), QString(), {}), 0); // never without a real range
+        // Time order, whatever the ROWIDs say.
+        const QList<QJsonObject> page = store.messages("c", 2);
+        QCOMPARE(page.last().value("guid").toString(), QString("m5"));
     }
 
     void dropsLinkPreviewPayloads() {
@@ -1562,6 +1566,36 @@ private slots:
         QCOMPARE(note.summary, QString("Priya Raman"));
         // Unread counts messages, not reactions.
         QCOMPARE(chats->get(0).value("unread").toInt(), unread);
+    }
+
+    // Messages in iCloud writes history it syncs down later with higher ROWIDs than
+    // newer messages: threads and their pages go by time, so the newest stay newest.
+    void threadsGoByTimeNotRowid() {
+        FakeMac mac;
+        const QString newest = "7 works. I'll grab coffee on the way";
+        {
+            Backend backend(mac.config());
+            backend.notifier()->setEnabled(false);
+            backend.start();
+            QVERIFY(waitLive(backend));
+            backend.openChat(Maya);
+            QTRY_VERIFY(rowWithText(backend, newest) >= 0);
+            mac.inject({{"cmd", "history"}, {"chat", Maya}, {"count", 60}, {"text", "from 2018"}});
+            QTRY_VERIFY_WITH_TIMEOUT(rowWithText(backend, "from 2018 59") >= 0, 10000);
+            QVERIFY(rowWithText(backend, "from 2018 59") < rowWithText(backend, newest));
+            QCOMPARE(Store::messageText(backend.store()->chat(Maya).value("last_message").toObject()), newest);
+        }
+        // A fresh mirror pages in from the Mac: its first page is the newest in time.
+        Config fresh = mac.config();
+        fresh.dataDirectory = mac.dir.path() + "/data-fresh";
+        Backend backend(fresh);
+        backend.notifier()->setEnabled(false);
+        backend.start();
+        QVERIFY(waitLive(backend));
+        backend.openChat(Maya);
+        QTRY_VERIFY_WITH_TIMEOUT(rowWithText(backend, newest) >= 0, 10000);
+        QVERIFY(rowWithText(backend, "from 2018 0") < 0); // the oldest are a page back
+        QVERIFY(rowWithText(backend, "from 2018 59") < rowWithText(backend, newest));
     }
 
     void searchFindsPeopleAndMessages() {

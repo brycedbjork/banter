@@ -219,3 +219,36 @@ final class StoreTests: XCTestCase {
         XCTAssertEqual(try s.messages(rowids: [m.rowid]).first?["group_event"]?["type"]?.string, "photo_changed")
     }
 }
+
+/// Messages in iCloud writes history it syncs down later with higher ROWIDs than newer
+/// messages, so pages, context and search go by time, not ROWID.
+final class TimeOrderTests: XCTestCase {
+    func testPagesAndSearchGoByTimeNotRowID() throws {
+        let f = try Fixture()
+        let c = try f.standardCast()
+        let now = Date()
+        func ago(_ s: Double) -> Int64 { AppleTime.chatDBValue(from: now.addingTimeInterval(-s)) }
+        let newest = try f.message(c.adaChat, .init(text: "see you at 7", sender: c.ada, date: ago(3600)))
+        let synced = try f.message(c.adaChat, .init(text: "see you in 2018", fromMe: true, date: ago(8 * 365 * 86400)))
+        let middle = try f.message(c.adaChat, .init(text: "see you soon", fromMe: true, date: ago(7200)))
+        XCTAssertGreaterThan(synced.rowid, newest.rowid, "the fixture writes the old one later, as iCloud does")
+        let s = try f.store()
+        func texts(_ ms: [JSON]) -> [String?] { ms.map { $0["parts"]?[0]?["text"]?.string } }
+
+        let (p1, more1) = try s.messagesPage(chat: c.adaChat, beforeRowID: nil, limit: 2)
+        XCTAssertEqual(texts(p1), ["see you soon", "see you at 7"])
+        XCTAssertTrue(more1)
+        let (p2, more2) = try s.messagesPage(chat: c.adaChat, beforeRowID: p1[0]["rowid"]?.int, limit: 2)
+        XCTAssertEqual(texts(p2), ["see you in 2018"])
+        XCTAssertFalse(more2)
+        XCTAssertEqual(texts(try s.messagesAfter(chat: c.adaChat, afterRowID: synced.rowid, limit: 5)), ["see you soon", "see you at 7"])
+        XCTAssertEqual(texts(try s.search(query: "see you", chat: nil, limit: 5)), ["see you at 7", "see you soon", "see you in 2018"])
+        XCTAssertEqual(try s.chat(guid: c.adaChat)?["last_message"]?["guid"]?.string, newest.guid)
+
+        let m = MCPServer(paths: f.paths, out: LineWriter { _ in })
+        let line = JSON.object([("jsonrpc", .string("2.0")), ("id", .int(1)), ("method", .string("tools/call")),
+                                ("params", .object([("name", .string("read_chat")), ("arguments", .object([("around", .string(middle.guid)), ("context", .int(1))]))]))]).serialized()
+        let text = try XCTUnwrap(m.handle(line)?["result"]?["content"]?[0]?["text"]?.string)
+        XCTAssertEqual(try JSON.parse(text)["messages"]?.array?.map { $0["text"]?.string }, ["see you in 2018", "see you soon", "see you at 7"])
+    }
+}

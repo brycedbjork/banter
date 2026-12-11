@@ -153,7 +153,7 @@ Messages only. The chat Messages would use for these people: for one handle its 
 People in Contacts whose name, number or email matches, case- and accent-insensitive; handles normalized as chat.db stores them.
 
 ### `messages.page`
-`{ "chat": "…", "before_rowid": 812345 | null, "limit": 50 }` → `{ "messages": [Message], "more": true }`, oldest first within the page.
+`{ "chat": "…", "before_rowid": 812345 | null, "limit": 50 }` → `{ "messages": [Message], "more": true }`, oldest first within the page. Pages go by time (the message's date, then its rowid), never by rowid alone: Messages in iCloud writes history it syncs down later with higher rowids than newer messages. `before_rowid` is the oldest message you have; the page is what came before it.
 
 ### `messages.search`
 `{ "query": "sauna", "chat": "…" | null, "limit": 50 }` → `{ "messages": [Message] }`, newest first, both stores. Matches decoded text (WhatsApp: text and captions), case- and accent-insensitive.

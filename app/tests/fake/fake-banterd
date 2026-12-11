@@ -17,6 +17,8 @@ in DIR/inject/ are applied live:
     {"cmd": "incoming", "chat": "...", "text": "...", "sender": "jonah"}
     {"cmd": "capabilities", "capabilities": {...}}
     {"cmd": "typing", "chat": "...", "active": true, "who": "..."}
+    {"cmd": "history", "chat": "...", "count": 60, "text": "old"}
+        (old messages with new rowids, as iCloud syncs them down)
     {"cmd": "reaction", "chat": "...", "sender": "jonah", "kind": "love", "emoji": null, "guid": "..."}
         (guid defaults to the chat's newest message of mine)
     {"cmd": "exit"}
@@ -193,7 +195,7 @@ class Fake:
     def chat_object(self, guid):
         c = dict(self.s["chats"][guid])
         msgs = [m for m in self.s["messages"].values() if m["chat"] == guid and m["kind"] != "group_event"]
-        msgs.sort(key=lambda m: m["rowid"])
+        msgs.sort(key=lambda m: (m["sent"] or "", m["rowid"]))
         c["last_message"] = msgs[-1] if msgs else None
         # The newest reaction, and the later of it and the last message, as banterd sends them.
         best = None
@@ -268,9 +270,12 @@ class Fake:
             chat = params.get("chat")
             if chat not in self.s["chats"]:
                 raise Err("not_found", "no such chat")
-            msgs = sorted((m for m in self.s["messages"].values() if m["chat"] == chat), key=lambda m: m["rowid"])
+            # By time, as banterd pages: history synced down later has higher rowids.
+            order = lambda m: (m["sent"] or "", m["rowid"])
+            msgs = sorted((m for m in self.s["messages"].values() if m["chat"] == chat), key=order)
             if params.get("before_rowid") is not None:
-                msgs = [m for m in msgs if m["rowid"] < params["before_rowid"]]
+                anchor = next((order(m) for m in msgs if m["rowid"] == params["before_rowid"]), ("~", 0))
+                msgs = [m for m in msgs if order(m) < anchor]
             limit = params.get("limit", 50)
             return {"messages": msgs[-limit:], "more": len(msgs) > limit}
         if method == "messages.search":
@@ -530,6 +535,15 @@ class Fake:
         if kind == "incoming":
             m = self.new_message(cmd["chat"], False, cmd["text"], cmd.get("sender") or sender_for(self.s, cmd["chat"]))
             self.added(m)
+        elif kind == "history":
+            # Old messages Messages in iCloud syncs down late: new rowids, old dates.
+            for i in range(cmd.get("count", 1)):
+                m = self.new_message(cmd["chat"], i % 2 == 0, "%s %d" % (cmd.get("text", "old"), i),
+                                     None if i % 2 == 0 else sender_for(self.s, cmd["chat"]))
+                m["sent"] = iso(dt.datetime(2018, 1, 31, 18, 0, tzinfo=dt.timezone.utc) + dt.timedelta(seconds=i))
+                if i % 2:
+                    self.s["chats"][cmd["chat"]]["unread"] -= 1
+                self.added(m)
         elif kind == "reaction":
             chat = cmd["chat"]
             target = self.s["messages"].get(cmd.get("guid") or "") or max(
